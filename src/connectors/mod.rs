@@ -273,4 +273,35 @@ mod tests {
         assert!(!missing(&[("topics", "a")]));
         assert!(!missing(&[("topics.regex", "a.*")]));
     }
+
+    #[test]
+    fn validate_config_reports_missing_invalid_and_misplaced_options() {
+        let connector = ConnectorDefinition::get_connector_by_name("PostgresSink").unwrap();
+        let mut plain: HashMap<String, String> = connector
+            .required_configs
+            .iter()
+            .map(|field| (field.name.clone(), "${var.value}".to_string()))
+            .collect();
+        let secret = config(&[("connection.password", "secret")]);
+        assert_eq!(connector.validate_config(&plain, &secret), Ok(()));
+
+        // An empty string in the non-sensitive block is a placeholder, not a leaked secret.
+        plain.insert("connection.password".to_string(), String::new());
+        assert_eq!(connector.validate_config(&plain, &secret), Ok(()));
+        plain.insert("connection.password".to_string(), "secret".to_string());
+        let error = connector.validate_config(&plain, &secret).unwrap_err();
+        assert!(error.contains("'connection.password' should be in config_sensitive"));
+        plain.remove("connection.password");
+
+        plain.insert("pk.mode".to_string(), "REPLACE".to_string());
+        let error = connector.validate_config(&plain, &secret).unwrap_err();
+        assert!(error.contains("Invalid value 'REPLACE' for field 'pk.mode'"));
+        plain.remove("pk.mode");
+
+        plain.remove("connection.host");
+        assert_eq!(
+            connector.validate_config(&plain, &secret),
+            Err("Missing required configuration: connection.host".to_string())
+        );
+    }
 }

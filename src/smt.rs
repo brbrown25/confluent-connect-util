@@ -24,14 +24,18 @@ struct Prop {
     values: &'static [&'static str],
 }
 
+// These helpers only run at compile time, which coverage tools cannot see.
+#[cfg(not(tarpaulin_include))]
 const fn req(name: &'static str) -> Prop {
     one_of(name, true, &[])
 }
 
+#[cfg(not(tarpaulin_include))]
 const fn opt(name: &'static str) -> Prop {
     one_of(name, false, &[])
 }
 
+#[cfg(not(tarpaulin_include))]
 const fn one_of(name: &'static str, required: bool, values: &'static [&'static str]) -> Prop {
     Prop {
         name,
@@ -976,5 +980,106 @@ mod tests {
             "reserved",
         );
         assert_clean(&oss(&props));
+    }
+
+    #[test]
+    fn boolean_properties_ignore_case_but_kafka_enums_do_not() {
+        let cast = |value: &str| {
+            oss(&[
+                ("transforms", "a"),
+                (
+                    "transforms.a.type",
+                    "org.apache.kafka.connect.transforms.Cast$Value",
+                ),
+                ("transforms.a.spec", "string"),
+                ("transforms.a.replace.null.with.default", value),
+            ])
+        };
+        assert_clean(&cast("TRUE"));
+        assert_one_error(&cast("yes"), "'yes'");
+        assert_one_error(
+            &oss(&[
+                ("transforms", "a"),
+                (
+                    "transforms.a.type",
+                    "org.apache.kafka.connect.transforms.TimestampConverter$Value",
+                ),
+                ("transforms.a.target.type", "timestamp"),
+            ]),
+            "'timestamp'",
+        );
+    }
+
+    #[test]
+    fn checks_negate() {
+        let report = oss(&[
+            ("transforms", "a"),
+            (
+                "transforms.a.type",
+                "org.apache.kafka.connect.transforms.Flatten$Value",
+            ),
+            ("transforms.a.negate", "maybe"),
+        ]);
+        assert_one_error(&report, "transforms.a.negate: invalid value 'maybe'");
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("no effect without a predicate"));
+    }
+
+    #[test]
+    fn regex_router_error_only_suggests_an_alternative_that_works() {
+        let props = [
+            ("transforms", "a"),
+            (
+                "transforms.a.type",
+                "org.apache.kafka.connect.transforms.RegexRouter",
+            ),
+            ("transforms.a.regex", "x"),
+            ("transforms.a.replacement", "y"),
+        ];
+        let cloud = |class| check(Platform::Cloud, class, ConnectorType::Sink, &props);
+        assert_one_error(&cloud("PostgresSink"), "TopicRegexRouter");
+        let unsupported = cloud("S3_SINK");
+        assert_one_error(&unsupported, "RegexRouter is not supported");
+        assert!(!unsupported.errors[0].contains("TopicRegexRouter"));
+    }
+
+    #[test]
+    fn rejects_logical_table_router_in_cloud() {
+        let props = [
+            ("transforms", "a"),
+            (
+                "transforms.a.type",
+                "io.debezium.transforms.ByLogicalTableRouter",
+            ),
+        ];
+        assert_one_error(
+            &check(
+                Platform::Cloud,
+                "MySqlCdcSourceV2",
+                ConnectorType::Source,
+                &props,
+            ),
+            "ByLogicalTableRouter is not supported",
+        );
+        assert_clean(&oss(&props));
+    }
+
+    #[test]
+    fn unknown_connector_type_skips_direction_specific_warnings() {
+        let config = HashMap::from([
+            ("transforms".to_string(), "a".to_string()),
+            (
+                "transforms.a.type".to_string(),
+                "org.apache.kafka.connect.transforms.TimestampRouter".to_string(),
+            ),
+        ]);
+        let mut report = Report::default();
+        let context = SmtContext {
+            platform: Platform::Cloud,
+            connector_class: "Unknown",
+            connector_type: None,
+        };
+        validate(&config, &context, &mut report);
+        assert_clean(&report);
     }
 }

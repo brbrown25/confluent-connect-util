@@ -465,12 +465,14 @@ impl ConnectUtilApp {
                 // FuncCall is a Box, so we need to dereference it
                 let func_name = func.name.as_str();
                 if func_name == "join" {
-                    if let Some(Expression::Array(arr)) = func.args.first() {
+                    if let [Expression::String(separator), Expression::Array(arr)] =
+                        func.args.as_slice()
+                    {
                         let values: Vec<String> = arr
                             .iter()
                             .filter_map(|e| self.extract_string_from_expression(e))
                             .collect();
-                        return Some(values.join(", "));
+                        return Some(values.join(separator));
                     }
                 }
                 Some(format!("${{{}(...)}}", func_name))
@@ -2240,5 +2242,81 @@ resource "confluent_connector" "c" {{
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn test_parse_every_kind_of_terraform_value() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let configs = app
+            .parse_terraform_configs(
+                r#"
+resource "confluent_connector" "c" {
+  config_nonsensitive = {
+    "connector.class" = "DatagenSource"
+    "string"          = "text"
+    "number"          = 5
+    "bool"            = true
+    "null"            = null
+    "array"           = ["a", "b"]
+    "join"            = join(",", ["a", var.topic])
+    "function"        = lower("A")
+    "reference"       = var.topic
+    "variable"        = topic
+    "template"        = "${var.prefix}-x"
+    "conditional"     = var.on ? "a" : "b"
+  }
+}
+"#,
+            )
+            .unwrap();
+        let config = &configs[0].config;
+        assert_eq!(config["string"], "text");
+        assert_eq!(config["number"], "5");
+        assert_eq!(config["bool"], "true");
+        assert_eq!(config["array"], "[a, b]");
+        assert_eq!(config["join"], "a,${var.topic}");
+        assert_eq!(config["reference"], "${var.topic}");
+        assert_eq!(config["variable"], "var.topic");
+        assert!(!config.contains_key("null"));
+        for key in ["join", "function", "reference", "template", "conditional"] {
+            assert!(is_unresolved(&config[key]), "{key}: {}", config[key]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connector_class_must_be_a_literal() {
+        let content = datagen("").replace("\"DatagenSource\"", "var.connector_class");
+        let error = validate(ConnectUtilApp::new().await.unwrap(), &content)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No connector configurations"));
+    }
+
+    #[tokio::test]
+    async fn test_config_block_that_is_not_a_map_is_ignored() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let configs = app
+            .parse_terraform_configs("module \"c\" {\n  config_nonsensitive = var.config\n}\n")
+            .unwrap();
+        assert!(configs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_oss_reports_a_missing_name_once() {
+        let class = "io.confluent.connect.oracle.xstream.cdc.OracleXStreamSourceConnector";
+        let definition = ConnectorDefinition::get_platform_connector(Platform::Oss, class).unwrap();
+        // Both the catalog and the framework checks require it.
+        assert!(definition.required_configs.iter().any(|f| f.name == "name"));
+
+        let configs =
+            kafka_connect::parse(&format!(r#"{{"connector.class": "{class}"}}"#)).unwrap();
+        let report = strict(Platform::Oss)
+            .await
+            .check_config(&configs[0], Some(&definition));
+        let missing_name = "Missing required configuration: name";
+        assert_eq!(
+            report.errors.iter().filter(|e| *e == missing_name).count(),
+            1
+        );
     }
 }
