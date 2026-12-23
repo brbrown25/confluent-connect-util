@@ -1,8 +1,12 @@
 use crate::error::ConnectUtilError;
+use crate::kafka_connect;
+use crate::smt::{self, SmtContext};
 use crate::terraform::TerraformGenerator;
 use crate::types::{
-    ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, TerraformConfigOptions,
+    ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, Platform,
+    TerraformConfigOptions,
 };
+use crate::validation::{is_unresolved, Report};
 use dialoguer::{theme::ColorfulTheme, FuzzySelect, Input, Select};
 use hcl::{Body, Expression};
 use std::collections::HashMap;
@@ -11,12 +15,28 @@ use std::path::Path;
 type TerraformParseResults = Result<Vec<ConnectorConfig>, ConnectUtilError>;
 
 /// Main application struct for the Connect Utility
-pub struct ConnectUtilApp;
+#[derive(Debug, Default)]
+pub struct ConnectUtilApp {
+    platform: Platform,
+    strict: bool,
+}
 
 impl ConnectUtilApp {
     /// Creates a new instance of ConnectUtilApp
     pub async fn new() -> Result<Self, ConnectUtilError> {
-        Ok(Self)
+        Ok(Self::default())
+    }
+
+    /// Selects the connector catalog and the configuration format
+    pub fn with_platform(mut self, platform: Platform) -> Self {
+        self.platform = platform;
+        self
+    }
+
+    /// Makes `validate_connector` fail when a configuration has errors
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
     }
 
     /// Non-interactive version for testing and programmatic use
@@ -95,11 +115,18 @@ impl ConnectUtilApp {
         };
 
         // Step 4: Get connector selection with fuzzy search
-        let available_connectors =
-            ConnectorDefinition::get_connectors_by_type(&connector_type_enum);
-        let connector_names: Vec<&str> = available_connectors
+        let available_connectors: Vec<ConnectorDefinition> =
+            ConnectorDefinition::get_platform_connectors(self.platform)
+                .into_iter()
+                .filter(|connector| connector.connector_type == connector_type_enum)
+                .collect();
+        let connector_names: Vec<String> = available_connectors
             .iter()
-            .map(|c| c.display_name.as_str())
+            .map(|c| match self.platform {
+                Platform::Cloud => c.display_name.clone(),
+                // Several self-managed classes can share a display name
+                Platform::Oss => format!("{} ({})", c.display_name, c.connector_class),
+            })
             .collect();
 
         let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
@@ -110,33 +137,42 @@ impl ConnectUtilApp {
 
         let selected_connector = &available_connectors[selection];
 
-        // Step 5: Generate Terraform configuration
-        // Topics can be manually specified in the generated Terraform
-        let topics = vec![];
-        let terraform_options = TerraformConfigOptions {
-            connector_name,
-            connector: selected_connector.clone(),
-            topics,
-            input_data_format: None,
-            output_data_format: None,
+        // Step 5: Generate the configuration
+        let (kind, output) = match self.platform {
+            Platform::Cloud => {
+                // Topics can be manually specified in the generated Terraform
+                let terraform_options = TerraformConfigOptions {
+                    connector_name,
+                    connector: selected_connector.clone(),
+                    topics: vec![],
+                    input_data_format: None,
+                    output_data_format: None,
+                };
+                let output = TerraformGenerator.generate_connector_config(terraform_options)?;
+                ("Terraform", output)
+            }
+            Platform::Oss => (
+                "Kafka Connect",
+                kafka_connect::generate(&connector_name, selected_connector)?,
+            ),
         };
-        let generator = TerraformGenerator;
-        let terraform_config = generator.generate_connector_config(terraform_options)?;
 
-        // Step 8: Output configuration
+        // Step 6: Output configuration
         if let Some(output_path) = options.output {
-            std::fs::write(&output_path, &terraform_config)?;
-            println!("✅ Terraform configuration written to: {}", output_path);
+            std::fs::write(&output_path, &output)?;
+            println!("✅ {} configuration written to: {}", kind, output_path);
         } else {
-            println!("📄 Generated Terraform Configuration:");
-            println!("{}", terraform_config);
+            println!("📄 Generated {} Configuration:", kind);
+            println!("{}", output);
         }
 
         Ok(())
     }
 
-    /// Validates a Terraform connector configuration file
-    /// Checks both the connector configuration and Terraform structure
+    /// Validates a connector configuration file: Terraform for Confluent Cloud, JSON for
+    /// self-managed Kafka Connect
+    ///
+    /// Configuration errors are printed, and only returned as an error in strict mode.
     pub async fn validate_connector(&mut self, config_file: &str) -> Result<(), ConnectUtilError> {
         let config_path = Path::new(config_file);
         if !config_path.exists() {
@@ -146,8 +182,29 @@ impl ConnectUtilApp {
             )));
         }
 
-        let terraform_content = std::fs::read_to_string(config_path)?;
+        let content = std::fs::read_to_string(config_path)?;
+        let invalid = match self.platform {
+            Platform::Cloud => self.validate_terraform(&content)?,
+            Platform::Oss => self.validate_json(&content)?,
+        };
 
+        if self.strict && invalid > 0 {
+            return Err(ConnectUtilError::Validation(format!(
+                "{} connector configuration(s) are invalid",
+                invalid
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates self-managed connector JSON and returns the number of invalid connectors
+    fn validate_json(&self, content: &str) -> Result<usize, ConnectUtilError> {
+        let configs = kafka_connect::parse(content)?;
+        self.validate_all(&configs)
+    }
+
+    /// Validates Terraform and returns the number of invalid connectors
+    fn validate_terraform(&self, terraform_content: &str) -> Result<usize, ConnectUtilError> {
         // Check if the entire file is commented out
         let all_lines_commented = terraform_content
             .lines()
@@ -159,13 +216,23 @@ impl ConnectUtilApp {
             println!("📋 Configuration Summary:");
             println!("  Status: Commented out");
             println!("  Note: This file contains no active connector configuration");
-            return Ok(());
+            return Ok(0);
         }
 
         // Parse the Terraform file to extract all connector configurations
-        let connector_configs = self.parse_terraform_configs(&terraform_content)?;
+        let connector_configs = self.parse_terraform_configs(terraform_content)?;
 
-        if connector_configs.is_empty() {
+        let invalid = self.validate_all(&connector_configs)?;
+
+        // Validate environment-specific Terraform structure
+        self.validate_terraform_structure(terraform_content)?;
+
+        Ok(invalid)
+    }
+
+    /// Validates and reports on each connector, and returns how many are invalid
+    fn validate_all(&self, configs: &[ConnectorConfig]) -> Result<usize, ConnectUtilError> {
+        if configs.is_empty() {
             return Err(ConnectUtilError::Config(
                 "No connector configurations found in the file.".to_string(),
             ));
@@ -173,54 +240,93 @@ impl ConnectUtilApp {
 
         println!(
             "🔍 Found {} connector configuration(s) to validate",
-            connector_configs.len()
+            configs.len()
         );
 
-        for (index, config) in connector_configs.iter().enumerate() {
+        let mut invalid = 0;
+        for (index, config) in configs.iter().enumerate() {
             println!(
                 "\n--- Validating Connector {} of {} ---",
                 index + 1,
-                connector_configs.len()
+                configs.len()
             );
 
-            // Find the connector definition
-            let connector_def = ConnectorDefinition::get_connector_by_name(&config.connector_class)
-                .ok_or_else(|| {
-                    ConnectUtilError::Config(format!(
-                        "Unknown connector: {}",
-                        config.connector_class
-                    ))
-                })?;
+            let definition =
+                ConnectorDefinition::get_platform_connector(self.platform, &config.connector_class);
+            if definition.is_none() && self.platform == Platform::Cloud {
+                return Err(ConnectUtilError::Config(unknown_connector_message(
+                    &config.connector_class,
+                )));
+            }
 
-            // Validate the configuration
-            match connector_def.validate_config(&config.config, &config.sensitive_config) {
-                Ok(()) => {
-                    println!("✅ Configuration is valid!");
-                    println!("📋 Configuration Summary:");
-                    println!("  Connector: {}", connector_def.display_name);
-                    println!("  Required configs: ✅ All present");
-                    println!("  Sensitive configs: ✅ Properly separated");
-                    println!("  Non-sensitive configs: {} fields", config.config.len());
-                    println!(
-                        "  Sensitive configs: {} fields",
-                        config.sensitive_config.len()
-                    );
+            let report = self.check_config(config, definition.as_ref());
+            print_report(config, definition.as_ref(), &report);
+            if !report.is_valid() {
+                invalid += 1;
+            }
+        }
+        Ok(invalid)
+    }
+
+    /// Runs every check on one connector configuration
+    fn check_config(
+        &self,
+        config: &ConnectorConfig,
+        definition: Option<&ConnectorDefinition>,
+    ) -> Report {
+        let mut report = Report::default();
+        let mut all_config = config.config.clone();
+        all_config.extend(config.sensitive_config.clone());
+
+        match definition {
+            Some(definition) => {
+                report.errors.extend(definition.option_errors(&all_config));
+            }
+            // Self-managed workers can run any plugin, so this is not an error by itself.
+            None if ConnectorDefinition::get_connector_by_name(&config.connector_class)
+                .is_some() =>
+            {
+                report.error(format!(
+                    "'{}' is a Confluent Cloud connector; use --platform cloud, or its self-managed class",
+                    config.connector_class
+                ))
+            }
+            None => report.warning(format!(
+                "'{}' is not in the catalog, so its own options were not checked",
+                config.connector_class
+            )),
+        }
+
+        let connector_type = definition.map(|definition| &definition.connector_type);
+        match self.platform {
+            Platform::Cloud => {
+                if let Some(definition) = definition {
+                    report
+                        .errors
+                        .extend(definition.misplaced_sensitive_errors(&config.config));
                 }
-                Err(error) => {
-                    println!("❌ Configuration validation failed:");
-                    println!("  {}", error);
-                }
+            }
+            Platform::Oss => {
+                let mut framework = Report::default();
+                kafka_connect::validate_framework(&all_config, connector_type, &mut framework);
+                // The catalog can require the same framework settings.
+                framework
+                    .errors
+                    .retain(|error| !report.errors.contains(error));
+                report.errors.extend(framework.errors);
             }
         }
 
-        // Note: We don't return an error here even if validation fails
-        // The validation errors are printed above, but the function should still return Ok
-        // unless there's a parsing error or other non-validation error
-
-        // Validate environment-specific Terraform structure
-        self.validate_terraform_structure(&terraform_content)?;
-
-        Ok(())
+        smt::validate(
+            &all_config,
+            &SmtContext {
+                platform: self.platform,
+                connector_class: &config.connector_class,
+                connector_type,
+            },
+            &mut report,
+        );
+        report
     }
 
     /// Parses Terraform content and extracts all connector configurations
@@ -318,7 +424,7 @@ impl ConnectUtilApp {
             if key == "config_nonsensitive" {
                 if let Some(map) = self.extract_map_from_expression(attr.expr()) {
                     for (key, value) in map {
-                        if key == "connector.class" {
+                        if key == "connector.class" && !is_unresolved(&value) {
                             *connector_class = value.clone();
                         }
                         config_nonsensitive.insert(key, value);
@@ -367,8 +473,7 @@ impl ConnectUtilApp {
                         return Some(values.join(", "));
                     }
                 }
-                // For other function calls, try to format as string
-                Some(format!("{}(...)", func_name))
+                Some(format!("${{{}(...)}}", func_name))
             }
             Expression::Array(arr) => {
                 let values: Vec<String> = arr
@@ -379,10 +484,16 @@ impl ConnectUtilApp {
             }
             Expression::Number(n) => Some(n.to_string()),
             Expression::Bool(b) => Some(b.to_string()),
+            Expression::Null => None,
+            // References, templates and conditionals are only known when Terraform runs. Keep
+            // them as `${...}`, so that the option counts as set but its value is not checked.
             _ => {
-                // For other expression types, try to convert to string
-                // This is a fallback for expressions we don't handle explicitly
-                None
+                let source = hcl::format::to_string(expr).unwrap_or_default();
+                Some(if is_unresolved(&source) {
+                    source
+                } else {
+                    format!("${{{}}}", source)
+                })
             }
         }
     }
@@ -664,7 +775,7 @@ impl ConnectUtilApp {
         &mut self,
         filter_type: Option<String>,
     ) -> Result<(), ConnectUtilError> {
-        let all_connectors = ConnectorDefinition::get_all_connectors();
+        let all_connectors = ConnectorDefinition::get_platform_connectors(self.platform);
 
         let filtered_connectors = if let Some(filter) = filter_type {
             let connector_type = match filter.to_lowercase().as_str() {
@@ -695,6 +806,61 @@ impl ConnectUtilApp {
         }
 
         Ok(())
+    }
+}
+
+fn print_report(
+    config: &ConnectorConfig,
+    definition: Option<&ConnectorDefinition>,
+    report: &Report,
+) {
+    if report.is_valid() {
+        println!("✅ Configuration is valid!");
+        println!("📋 Configuration Summary:");
+        println!(
+            "  Connector: {}",
+            definition.map_or(&config.connector_class, |d| &d.display_name)
+        );
+        println!("  Non-sensitive configs: {} fields", config.config.len());
+        println!(
+            "  Sensitive configs: {} fields",
+            config.sensitive_config.len()
+        );
+    } else {
+        println!("❌ Configuration validation failed:");
+        for error in &report.errors {
+            println!("  {}", error);
+        }
+    }
+    for warning in &report.warnings {
+        println!("  ⚠️  {}", warning);
+    }
+}
+
+/// Explains an unknown class, pointing at the likely intended one
+fn unknown_connector_message(class: &str) -> String {
+    let normalize = |name: &str| -> String {
+        name.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let wanted = normalize(class);
+    if ConnectorDefinition::get_platform_connector(Platform::Oss, class).is_some() {
+        return format!(
+            "Unknown connector: {}. It is a self-managed connector; use --platform oss",
+            class
+        );
+    }
+    match ConnectorDefinition::get_all_connectors()
+        .into_iter()
+        .find(|connector| normalize(&connector.name) == wanted)
+    {
+        Some(connector) => format!(
+            "Unknown connector: {}. Did you mean '{}'?",
+            class, connector.name
+        ),
+        None => format!("Unknown connector: {}", class),
     }
 }
 
@@ -1932,5 +2098,147 @@ resource "confluent_connector" "test_connector" {
         assert!(terraform.contains("config_sensitive = {"));
         assert!(terraform.contains("password = \"<REPLACE_WITH_ACTUAL_VALUE>\""));
         assert!(terraform.contains("secret = \"<REPLACE_WITH_ACTUAL_VALUE>\""));
+    }
+
+    /// Validates `content` through the public entry point
+    async fn validate(app: ConnectUtilApp, content: &str) -> Result<(), ConnectUtilError> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        let mut app = app;
+        app.validate_connector(file.path().to_str().unwrap()).await
+    }
+
+    async fn strict(platform: Platform) -> ConnectUtilApp {
+        ConnectUtilApp::new()
+            .await
+            .unwrap()
+            .with_platform(platform)
+            .with_strict(true)
+    }
+
+    fn datagen(extra: &str) -> String {
+        format!(
+            r#"
+resource "confluent_connector" "c" {{
+  status = "RUNNING"
+  environment {{
+    id = var.environment_id
+  }}
+  kafka_cluster {{
+    id = var.kafka_cluster.id
+  }}
+  config_sensitive = {{}}
+  config_nonsensitive = {{
+    "connector.class"    = "DatagenSource"
+    "name"               = "${{var.prefix}}-datagen"
+    "kafka.topic"        = var.topics.orders.name
+    "output.data.format" = local.formats.avro
+    "tasks.max"          = 1
+    {extra}
+  }}
+}}
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn test_strict_accepts_references_in_required_and_enumerated_fields() {
+        let result = validate(strict(Platform::Cloud).await, &datagen("")).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_invalid_smt_only_fails_in_strict_mode() {
+        let content = datagen(
+            r#""transforms" = "route"
+            "transforms.route.type" = "org.apache.kafka.connect.transforms.RegexRouter""#,
+        );
+        let lenient = ConnectUtilApp::new().await.unwrap();
+        assert!(validate(lenient, &content).await.is_ok());
+
+        let error = validate(strict(Platform::Cloud).await, &content)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ConnectUtilError::Validation(_)));
+    }
+
+    #[tokio::test]
+    async fn test_smt_with_nested_class_is_accepted() {
+        let content = datagen(
+            r#""transforms" = "mask"
+            "transforms.mask.type" = "org.apache.kafka.connect.transforms.MaskField$Value"
+            "transforms.mask.fields" = "ssn""#,
+        );
+        let result = validate(strict(Platform::Cloud).await, &content).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_validate_oss_json() {
+        let config = |url: &str| {
+            format!(
+                r#"{{"name": "jdbc", "config": {{
+                    "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+                    "tasks.max": "1", "topics": "orders"{url},
+                    "connection.password": "${{file:/secrets:password}}"}}}}"#
+            )
+        };
+        let valid = config(r#", "connection.url": "jdbc:postgresql://db/x""#);
+        let result = validate(strict(Platform::Oss).await, &valid).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(validate(strict(Platform::Oss).await, &config(""))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_oss_accepts_custom_plugins_but_not_cloud_classes() {
+        let config = |class: &str| format!(r#"{{"name": "a", "connector.class": "{class}"}}"#);
+        assert!(
+            validate(strict(Platform::Oss).await, &config("com.example.MySource"))
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate(strict(Platform::Oss).await, &config("DatagenSource"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_unknown_connector_message_suggests_a_fix() {
+        assert!(unknown_connector_message("AlloyDBSink").contains("'AlloyDbSink'"));
+        assert!(
+            unknown_connector_message("io.confluent.connect.jdbc.JdbcSinkConnector")
+                .contains("--platform oss")
+        );
+        assert_eq!(unknown_connector_message("Nope"), "Unknown connector: Nope");
+    }
+
+    #[tokio::test]
+    async fn test_generated_terraform_is_valid_for_every_connector() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let mut problems = Vec::new();
+        for connector in ConnectorDefinition::get_all_connectors() {
+            let terraform = TerraformGenerator
+                .generate_connector_config(TerraformConfigOptions {
+                    connector_name: "my-connector".to_string(),
+                    connector: connector.clone(),
+                    topics: vec![],
+                    input_data_format: None,
+                    output_data_format: None,
+                })
+                .unwrap();
+            let configs = app.parse_terraform_configs(&terraform).unwrap();
+            assert_eq!(configs.len(), 1);
+            for error in app.check_config(&configs[0], Some(&connector)).errors {
+                // Placeholders are for the user to replace.
+                if !error.contains("<REPLACE_WITH_") {
+                    problems.push(format!("{}: {error}", connector.name));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }

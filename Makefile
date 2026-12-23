@@ -1,4 +1,4 @@
-.PHONY: help build release debug test test-watch lint lint-fix fmt fmt-check coverage clean install-tools check all
+.PHONY: help sync-catalog build release debug test test-watch lint lint-fix fmt fmt-check coverage clean install-tools check all
 
 # Default target
 .DEFAULT_GOAL := help
@@ -61,6 +61,9 @@ all: fmt lint test ## Format, lint, and test
 
 clean: ## Clean build artifacts
 	$(CARGO) clean
+
+sync-catalog: ## Refresh the connector catalog from the Confluent docs
+	$(CARGO) run --release --features sync -- sync
 
 install-tools: ## Install development tools (cargo-tarpaulin, cargo-watch)
 	$(CARGO) install cargo-tarpaulin cargo-watch

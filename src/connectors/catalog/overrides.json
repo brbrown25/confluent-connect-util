@@ -1,0 +1,70 @@
+{
+  "cloud": {
+    "*": {
+      "not_required": [
+        "aws.cloudwatch.log.streams",
+        "catalog.pattern",
+        "compression.codec",
+        "connection.username",
+        "input.key.format",
+        "kafka.auth.mode",
+        "kafka.service.account.id",
+        "mq.username",
+        "pk.fields",
+        "pk.mode",
+        "provider.integration.id",
+        "rabbitmq.delivery.mode",
+        "rotate.interval.ms",
+        "s3.compression.level",
+        "salesforce.username",
+        "schema.pattern",
+        "secret.manager",
+        "secret.manager.managed.configs",
+        "secret.manager.provider.integration.id"
+      ]
+    },
+    "OpenSearchSink": {
+      "not_required": ["index2.name", "index3.name"]
+    },
+    "OracleXStreamSource": {
+      "not_required": ["database.pdb.name", "table.exclude.list", "table.include.list"]
+    },
+    "io.confluent.connect.oracle.xstream.cdc.OracleXStreamSourceConnector": {
+      "not_required": ["database.pdb.name", "table.exclude.list", "table.include.list"]
+    }
+  },
+  "oss": {
+    "*": {
+      "not_required": [
+        "behavior.on.error",
+        "confluent.license",
+        "confluent.topic.bootstrap.servers",
+        "gcs.credentials.path",
+        "gcs.credentials.provider.class",
+        "halt.on.error",
+        "java.naming.security.principal",
+        "key.schema",
+        "reporter.bootstrap.servers",
+        "sftp.password",
+        "topics",
+        "value.converter",
+        "value.schema"
+      ]
+    },
+    "io.confluent.connect.azure.blob.storage.AzureBlobStorageSourceConnector": {
+      "valid_values": { "mode": ["GENERIC", "RESTORE_BACKUP", "RESTORE_BACKUP_FULL_RECORD"] }
+    },
+    "io.confluent.connect.gcs.GcsSourceConnector": {
+      "valid_values": { "mode": ["GENERIC", "RESTORE_BACKUP", "RESTORE_BACKUP_FULL_RECORD"] }
+    },
+    "io.confluent.connect.s3.source.S3SourceConnector": {
+      "valid_values": { "mode": ["GENERIC", "RESTORE_BACKUP", "RESTORE_BACKUP_FULL_RECORD"] }
+    },
+    "io.confluent.connect.s3.S3SinkConnector": {
+      "required": ["s3.bucket.name", "storage.class"]
+    },
+    "io.debezium.connector.sqlserver.SqlServerConnector": {
+      "valid_values": { "snapshot.mode": [] }
+    }
+  }
+}

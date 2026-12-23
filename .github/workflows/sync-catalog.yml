@@ -1,0 +1,61 @@
+name: Sync connector catalog
+
+on:
+  schedule:
+    - cron: '0 6 * * 1' # Mondays, 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-catalog
+
+env:
+  CARGO_TERM_COLOR: always
+  BRANCH: automation/sync-catalog
+
+jobs:
+  sync:
+    name: Sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Refresh catalog from the Confluent docs
+        run: cargo run --release --features sync -- sync
+
+      - name: Check for changes
+        id: changes
+        run: |
+          if git diff --quiet -- src/connectors/catalog; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Pull requests opened with GITHUB_TOKEN do not trigger the CI workflow, so test here.
+      - name: Run tests
+        if: steps.changes.outputs.changed == 'true'
+        run: cargo test --all-features
+
+      - name: Open or update the pull request
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add src/connectors/catalog
+          git commit -m "chore(catalog): sync connector options from the Confluent docs"
+          git push --force origin "$BRANCH"
+          if [ -z "$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[].number')" ]; then
+            gh pr create --head "$BRANCH" --base main \
+              --title "chore(catalog): sync connector options from the Confluent docs" \
+              --body "Generated from the public Confluent docs. Tests passed in the sync workflow. Check newly required options and changed valid values before merging; corrections belong in overrides.json."
+          fi
