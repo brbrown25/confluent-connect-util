@@ -102,7 +102,8 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage/cobertura.xml
-          fail_ci_if_error: true
+          # Dependabot PRs cannot read the token, so their upload is allowed to fail.
+          fail_ci_if_error: ${{ github.event.pull_request.user.login != 'dependabot[bot]' }}
       
       - name: Generate HTML coverage report
         run: cargo tarpaulin --out Html --output-dir coverage
@@ -114,3 +115,14 @@ jobs:
           path: coverage/tarpaulin-report.html
           retention-days: 30
 
+  # One check for branch protection to require, whatever the jobs above are called.
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [lint, test, coverage]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that every job succeeded
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: test "$FAILED" = false
