@@ -4,10 +4,11 @@ name: Auto-merge Dependabot
 # version number as the breaking one, so 1.2 -> 1.3 is compatible but 0.11 -> 0.12 is not. Breaking
 # bumps and all GitHub Actions bumps wait for a person.
 #
-# pull_request_target runs the base branch's copy of this workflow, whatever the PR contains.
+# This uses pull_request because GitHub blocks pull_request_target on public repositories by default.
+# The permissions below raise Dependabot's read-only token; pull requests from forks stay read-only.
 # Never check out or run PR code here.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
     branches: [main]
 
