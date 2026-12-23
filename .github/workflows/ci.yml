@@ -121,8 +121,17 @@ jobs:
     if: always()
     needs: [lint, test, coverage]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
     steps:
+      # Ask for the job results instead of using `needs.*.result`, which did not report a matrix job
+      # that was cancelled because it never got a runner.
       - name: Check that every job succeeded
         env:
-          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
-        run: test "$FAILED" = false
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name != "ci-ok") | "\(.conclusion) \(.name)"')
+          echo "$jobs"
+          # Passes only if there are jobs and every one of them succeeded.
+          [[ -n "$jobs" ]] && ! grep -qv '^success ' <<< "$jobs"
