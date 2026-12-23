@@ -12,7 +12,8 @@ A powerful CLI tool for validating and generating Confluent Kafka Connect connec
 - 🎯 **Interactive Connector Generation**: Guided prompts for creating Terraform configurations for Kafka Connect connectors
 - ✅ **Configuration Validation**: Validate existing connector configurations against connector definitions
 - 🔍 **Plugin Discovery**: List and explore available connector plugins from Confluent Cloud
-- 📦 **62+ Connector Types**: Support for all major Confluent Cloud connectors (source and sink)
+- 📦 **230 Connector Classes**: About 120 for Confluent Cloud and 110 for self-managed Kafka Connect, kept in sync with the Confluent docs
+- 🔀 **SMT Validation**: Checks Single Message Transforms and predicates
 - 🎨 **Fuzzy Search**: Interactive topic selection with fuzzy search capabilities
 - 🔒 **Security**: Proper handling of sensitive configuration fields
 - 📝 **Terraform Generation**: Generates Terraform configurations using HCL library for robust parsing and generation
@@ -140,6 +141,36 @@ The validation checks:
 - Connector configuration structure (required fields, sensitive fields)
 - Terraform resource structure (status, environment, kafka_cluster blocks)
 - Connector-specific configuration requirements
+- Single Message Transforms (SMTs) and predicates
+
+Configuration errors are printed, but the command still exits with 0. Add `--strict` to exit with an
+error instead, for example in CI:
+
+```bash
+connect-util validate --config-file connector.tf --strict
+```
+
+Terraform references such as `var.topic` count as set, but their values cannot be checked.
+
+SMT checks cover missing or misspelled types, missing `$Key`/`$Value` suffixes, required properties,
+invalid values, duplicate aliases and undefined predicates. On Confluent Cloud they also cover the limit of
+10 transforms, reserved aliases and unsupported transforms such as `RegexRouter`. Custom transform
+classes only give a warning.
+
+#### Self-Managed Kafka Connect
+
+Every command targets Confluent Cloud by default. Add `--platform oss` for connectors that run on your
+own Connect workers. These use Java class names, different option names, and the JSON format of the
+Connect REST API instead of Terraform:
+
+```bash
+connect-util list-plugins --platform oss
+connect-util generate --platform oss --name my-sink --output my-sink.json
+connect-util validate --platform oss --config-file my-sink.json
+```
+
+Connectors that are not in the catalog give a warning, and their framework settings and SMTs are still
+checked. Many of the self-managed connectors in the catalog need a Confluent license.
 
 ### Advanced Usage Examples
 
@@ -249,17 +280,17 @@ resource "confluent_connector" "my_connector" {
 
 ## Supported Connectors
 
-The tool supports 62+ connector types including:
+The tool supports about 120 Confluent Cloud connector classes, including:
 
 ### Source Connectors
 - **PostgresCdcSourceV2**: PostgreSQL Change Data Capture
 - **MySqlCdcSourceV2**: MySQL Change Data Capture
-- **JdbcSourceConnector**: Generic JDBC source
-- **HttpSourceConnector**: HTTP API polling
-- **AmazonS3Source**: Amazon S3 source
-- **GoogleCloudPubSubSource**: Google Cloud Pub/Sub
+- **PostgresSource**: PostgreSQL (JDBC)
+- **HttpSourceV2**: HTTP API polling
+- **S3Source**: Amazon S3 source
+- **PubSubSource**: Google Cloud Pub/Sub
 - **AzureEventHubsSource**: Azure Event Hubs
-- **GitHubSource**: GitHub integration
+- **GithubSource**: GitHub integration
 - **DatagenSource**: Data generation for testing
 - And many more...
 
@@ -267,15 +298,15 @@ The tool supports 62+ connector types including:
 - **S3_SINK**: Amazon S3 storage
 - **PostgresSink**: PostgreSQL sink
 - **MySqlSink**: MySQL sink
-- **ElasticsearchSink**: Elasticsearch indexing
-- **MongoDBSink**: MongoDB storage
-- **BigQuerySink**: Google BigQuery
+- **ElasticsearchSinkV2**: Elasticsearch indexing
+- **MongoDbAtlasSink**: MongoDB storage
+- **BigQueryStorageSink**: Google BigQuery
 - **SnowflakeSink**: Snowflake data warehouse
 - **ClickHouseSink**: ClickHouse analytics database
 - **SplunkSink**: Splunk logging platform
 - And many more...
 
-Run `connect-util list-plugins` to see the complete list.
+Run `connect-util list-plugins` to see the complete list, or `connect-util list-plugins --platform oss` for self-managed connectors.
 
 ## Development
 
@@ -356,6 +387,22 @@ make clean
 # Install development tools
 make install-tools
 ```
+
+### Updating the Connector Catalog
+
+Connector options live in `src/connectors/catalog/cloud.json` and `oss.json`. Do not edit these files.
+They are generated from the public Confluent docs:
+
+```bash
+make sync-catalog
+```
+
+The docs do not mark required options, so the sync infers them: high importance, no default, and set in
+every complete example. Put corrections in `src/connectors/catalog/overrides.json`, which the sync
+applies on top. The sync writes nothing if a connector has disappeared, unless you pass `--allow-removals`.
+
+The `Sync connector catalog` workflow does this weekly and opens a pull request. It needs
+**Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**.
 
 ### Running Tests
 

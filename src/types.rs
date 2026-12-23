@@ -18,6 +18,17 @@ pub struct Environment {
 }
 
 // CLI and Application Types
+
+/// Where the connector runs, which decides its class names, options and file format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Platform {
+    /// Fully managed connectors in Confluent Cloud, configured with Terraform
+    #[default]
+    Cloud,
+    /// Self-managed Kafka Connect workers, configured with JSON
+    Oss,
+}
+
 #[derive(Debug, Default)]
 pub struct ConnectorOptions {
     pub name: Option<String>,

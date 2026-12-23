@@ -1,8 +1,13 @@
 pub mod app;
 pub mod connectors;
 pub mod error;
+pub mod kafka_connect;
+pub mod smt;
+#[cfg(feature = "sync")]
+pub mod sync;
 pub mod terraform;
 pub mod types;
+pub mod validation;
 
 pub use error::ConnectUtilError;
 

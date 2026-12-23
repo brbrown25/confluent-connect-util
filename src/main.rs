@@ -1,5 +1,9 @@
 use clap::{Parser, Subcommand};
-use connect_util::{app::ConnectUtilApp, error::ConnectUtilError, types::ConnectorOptions};
+use connect_util::{
+    app::ConnectUtilApp,
+    error::ConnectUtilError,
+    types::{ConnectorOptions, Platform},
+};
 use tracing::info;
 
 #[derive(Parser)]
@@ -9,6 +13,14 @@ use tracing::info;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+
+    /// Where the connector runs
+    #[arg(short, long, global = true, value_enum, default_value_t)]
+    platform: Platform,
+
+    /// With `validate`: exit with an error if any configuration is invalid
+    #[arg(long, global = true)]
+    strict: bool,
 }
 
 #[derive(Subcommand)]
@@ -37,6 +49,18 @@ enum Commands {
         #[arg(short, long)]
         r#type: Option<String>,
     },
+
+    /// Refresh the built-in connector catalog from the Confluent documentation
+    #[cfg(feature = "sync")]
+    Sync {
+        /// Directory that holds the catalog files
+        #[arg(long, default_value = "src/connectors/catalog")]
+        catalog_dir: std::path::PathBuf,
+
+        /// Write the catalog even if connectors have disappeared from the documentation
+        #[arg(long)]
+        allow_removals: bool,
+    },
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -46,7 +70,10 @@ async fn main() -> Result<(), ConnectUtilError> {
 
     let cli = Cli::parse();
 
-    let mut app = ConnectUtilApp::new().await?;
+    let mut app = ConnectUtilApp::new()
+        .await?
+        .with_platform(cli.platform)
+        .with_strict(cli.strict);
 
     match cli.command {
         Commands::Generate { name, output } => {
@@ -63,6 +90,14 @@ async fn main() -> Result<(), ConnectUtilError> {
         Commands::ListPlugins { r#type } => {
             info!("Listing available connector plugins");
             app.list_plugins(r#type).await?;
+        }
+
+        #[cfg(feature = "sync")]
+        Commands::Sync {
+            catalog_dir,
+            allow_removals,
+        } => {
+            connect_util::sync::sync(&catalog_dir, allow_removals)?;
         }
     }
 

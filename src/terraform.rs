@@ -1,5 +1,8 @@
 use crate::error::ConnectUtilError;
-use crate::types::{ConnectorDefinition, ConnectorType, DataFormat, TerraformConfigOptions};
+use crate::types::{
+    ConnectorDefinition, ConnectorType, DataFormat, Platform, TerraformConfigOptions,
+};
+use crate::{connectors::catalog_entry, kafka_connect::placeholder_for};
 use hcl::{Block, Body, Expression, Identifier, Object, ObjectKey, Traversal, Variable};
 
 /// Terraform generator for creating connector configurations
@@ -15,7 +18,7 @@ impl TerraformGenerator {
 
         // Build config_sensitive map as Expression::Object
         let mut config_sensitive_obj = Object::new();
-        for sensitive_config in &options.connector.sensitive_configs {
+        for sensitive_config in Self::sensitive_configs_to_emit(&options.connector) {
             // Use Expression::String for keys with dots or special characters
             let key = if sensitive_config.contains('.') {
                 ObjectKey::Expression(Expression::String(sensitive_config.clone()))
@@ -104,6 +107,16 @@ impl TerraformGenerator {
             &options.connector,
             &options,
         )?;
+
+        // Fill in whatever else the connector requires
+        for field in &options.connector.required_configs {
+            let key = Self::make_object_key(&field.name);
+            if !config_nonsensitive_obj.contains_key(&key)
+                && !["output.data.format", "tasks.max"].contains(&field.name.as_str())
+            {
+                config_nonsensitive_obj.insert(key, Expression::String(placeholder_for(field)));
+            }
+        }
 
         // Add output data format
         let output_format = options
@@ -202,6 +215,23 @@ impl TerraformGenerator {
             .map_err(|e| ConnectUtilError::Terraform(format!("Failed to serialize HCL: {}", e)))?;
 
         Ok(hcl_string)
+    }
+
+    /// Connectors have many optional secrets (TLS keys, alternative credentials). For connectors in
+    /// the catalog, emit only the ones the documented examples use.
+    fn sensitive_configs_to_emit(connector: &ConnectorDefinition) -> Vec<&String> {
+        let examples = catalog_entry(Platform::Cloud, &connector.connector_class)
+            .map(|entry| &entry.example_configs)
+            .filter(|examples| !examples.is_empty());
+        connector
+            .sensitive_configs
+            .iter()
+            .filter(|name| match examples {
+                // The generated configuration uses a service account instead of an API key.
+                Some(examples) => examples.contains(name) && !name.starts_with("kafka.api."),
+                None => true,
+            })
+            .collect()
     }
 
     /// Convert DataFormat to Expression for use in HCL
@@ -407,7 +437,7 @@ impl TerraformGenerator {
                 );
                 config_obj.insert(
                     Self::make_object_key("time.precision.mode"),
-                    Expression::String("adaptive".to_string()),
+                    Expression::String("adaptive_time_microseconds".to_string()),
                 );
                 config_obj.insert(
                     Self::make_object_key("cleanup.policy"),
@@ -492,7 +522,8 @@ impl TerraformGenerator {
                     Expression::String("false".to_string()),
                 );
             }
-            "PostgreSQLSource" => {
+            // The second name in each pair is the current Confluent Cloud class
+            "PostgreSQLSource" | "PostgresSource" => {
                 config_obj.insert(
                     Self::make_object_key("connection.host"),
                     Expression::String("<REPLACE_WITH_DB_HOST>".to_string()),
@@ -596,7 +627,7 @@ impl TerraformGenerator {
                     Expression::String("2500".to_string()),
                 );
             }
-            "MySQLSource" => {
+            "MySQLSource" | "MySqlSource" => {
                 config_obj.insert(
                     Self::make_object_key("connection.host"),
                     Expression::String("<REPLACE_WITH_DB_HOST>".to_string()),
@@ -638,7 +669,7 @@ impl TerraformGenerator {
                     Expression::String("TABLE".to_string()),
                 );
             }
-            "MySQLSink" => {
+            "MySQLSink" | "MySqlSink" => {
                 config_obj.insert(
                     Self::make_object_key("connection.host"),
                     Expression::String("<REPLACE_WITH_DB_HOST>".to_string()),
