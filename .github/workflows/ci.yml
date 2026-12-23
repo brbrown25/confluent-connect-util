@@ -103,7 +103,7 @@ jobs:
         run: cargo tarpaulin --out Xml --output-dir coverage
       
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ./coverage/cobertura.xml
