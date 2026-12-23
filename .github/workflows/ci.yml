@@ -5,6 +5,10 @@ on:
     branches: [ main, develop ]
   pull_request:
     branches: [ main, develop ]
+  # Auto-merged Dependabot updates do not trigger the push run, so test main in full every week.
+  schedule:
+    - cron: "0 6 * * 3"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -45,7 +49,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS jobs often never get a runner, which blocks pull requests, so they run only on main.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         rust: [stable]
     steps:
       - uses: actions/checkout@v4
