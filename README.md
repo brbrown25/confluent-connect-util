@@ -18,25 +18,24 @@ can check a pull request without a running cluster or credentials.
 
 ## Installation
 
-From version 0.1.0:
-
 ```bash
+# macOS and Linux, with Homebrew
+brew install brbrown25/tap/connect-util
+
 # Windows, with Scoop
 scoop install https://github.com/brbrown25/confluent-connect-util/releases/latest/download/connect-util.json
 
-# Any platform with cargo-binstall
-cargo binstall --git https://github.com/brbrown25/confluent-connect-util connect-util
+# Any platform, with Rust 1.85 or later
+cargo install --locked connect-util
+
+# Any platform with cargo-binstall; downloads a release instead of building
+cargo binstall connect-util
 
 # Container image
 docker run --rm -v "$PWD:/work" ghcr.io/brbrown25/connect-util validate .
 ```
 
-Or download a binary from the [releases](https://github.com/brbrown25/confluent-connect-util/releases), or
-build it with Rust 1.85 or later:
-
-```bash
-cargo install --locked --git https://github.com/brbrown25/confluent-connect-util
-```
+Or download a binary from the [releases](https://github.com/brbrown25/confluent-connect-util/releases).
 
 See [Installation](https://brbrown25.github.io/confluent-connect-util/install.html) for checksums, provenance and shell completions.
 
