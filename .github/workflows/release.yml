@@ -43,9 +43,10 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             packages: musl-tools
-          # One job for both, because macOS runners are often in short supply.
+          # One job for both, on Intel, because ARM64 macOS runners are often in short supply. Apple's
+          # tools build for either from either. GitHub will retire this label with macOS 15.
           - target: aarch64-apple-darwin,x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: aarch64-pc-windows-msvc
