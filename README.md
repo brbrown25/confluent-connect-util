@@ -59,7 +59,7 @@ sudo mv connect-util /usr/local/bin/
 
 #### Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) 1.70 or later
+- [Rust](https://www.rust-lang.org/tools/install) 1.85 or later
 - Cargo (comes with Rust)
 
 #### Build
@@ -312,7 +312,7 @@ Run `connect-util list-plugins` to see the complete list, or `connect-util list-
 
 ### Prerequisites
 
-- Rust 1.70 or later
+- Rust 1.85 or later
 - Cargo
 - Make (optional, for using Makefile commands)
 
