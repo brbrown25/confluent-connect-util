@@ -407,6 +407,14 @@ impl ConnectUtilApp {
         let mut report = Report::default();
         let mut all_config = config.config.clone();
         all_config.extend(config.sensitive_config.clone());
+        for (name, value) in &all_config {
+            if value.contains("<REPLACE_WITH_") {
+                report.error(format!(
+                    "Configuration '{}' still contains a placeholder: {}",
+                    name, value
+                ));
+            }
+        }
 
         match definition {
             Some(definition) => {
@@ -2565,6 +2573,24 @@ resource "confluent_connector" "c" {{
 "
             )
         );
+    }
+
+    #[tokio::test]
+    async fn test_strict_rejects_unreplaced_placeholders() {
+        let placeholder_topic =
+            datagen("").replace("var.topics.orders.name", "\"<REPLACE_WITH_TOPIC_NAME>\"");
+        let error = validate(strict(Platform::Cloud).await, &placeholder_topic)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid"));
+
+        let placeholder_secret = datagen("").replace(
+            "config_sensitive = {}",
+            "config_sensitive = { \"connection.password\" = \"<REPLACE_WITH_ACTUAL_VALUE>\" }",
+        );
+        assert!(validate(strict(Platform::Cloud).await, &placeholder_secret)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
