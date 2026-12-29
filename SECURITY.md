@@ -13,4 +13,4 @@ Only the latest release gets security fixes.
 
 ## What the tool does with your configuration
 
-`validate`, `generate` and `list-plugins` work offline and do not send your configuration anywhere.
+`validate`, `generate`, `list-plugins` and `describe` work offline and do not send your configuration anywhere.

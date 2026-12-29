@@ -1,5 +1,6 @@
 pub mod app;
 pub mod connectors;
+pub mod describe;
 pub mod error;
 pub mod files;
 pub mod kafka_connect;
