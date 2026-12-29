@@ -58,11 +58,13 @@ impl TerraformGenerator {
         // Add topics configuration - handle connector-specific patterns
         if options.topics.is_empty() {
             if options.connector.connector_type == ConnectorType::Sink {
-                config_nonsensitive_obj.insert(
-                    Self::make_object_key("topics"),
-                    Expression::String("<REPLACE_WITH_TOPIC_NAME>".to_string()),
-                );
-            } else {
+                if Self::documents(&options.connector, "topics") {
+                    config_nonsensitive_obj.insert(
+                        Self::make_object_key("topics"),
+                        Expression::String("<REPLACE_WITH_TOPIC_NAME>".to_string()),
+                    );
+                }
+            } else if Self::documents(&options.connector, "topic.prefix") {
                 config_nonsensitive_obj.insert(
                     Self::make_object_key("topic.prefix"),
                     Expression::String("<REPLACE_WITH_TOPIC_PREFIX>".to_string()),
@@ -70,12 +72,7 @@ impl TerraformGenerator {
             }
         } else {
             // Check if this connector uses topic.prefix (like PostgreSQL CDC Source V2)
-            if options
-                .connector
-                .required_configs
-                .iter()
-                .any(|config| config.name == "topic.prefix")
-            {
+            if Self::documents(&options.connector, "topic.prefix") {
                 config_nonsensitive_obj.insert(
                     Self::make_object_key("topic.prefix"),
                     Expression::String("<REPLACE_WITH_TOPIC_PREFIX>".to_string()),
@@ -109,6 +106,31 @@ impl TerraformGenerator {
             &options.connector,
             &options,
         )?;
+        // Drop any connector-specific option the catalog does not document.
+        let undocumented: Vec<ObjectKey> = config_nonsensitive_obj
+            .iter()
+            .filter_map(|(key, _)| {
+                let name = match key {
+                    ObjectKey::Identifier(ident) => ident.to_string(),
+                    ObjectKey::Expression(Expression::String(value)) => value.clone(),
+                    _ => return None,
+                };
+                let standard = [
+                    "connector.class",
+                    "name",
+                    "kafka.auth.mode",
+                    "kafka.deployment.type",
+                ];
+                if standard.contains(&name.as_str()) || Self::documents(&options.connector, &name) {
+                    None
+                } else {
+                    Some(key.clone())
+                }
+            })
+            .collect();
+        for key in undocumented {
+            config_nonsensitive_obj.remove(&key);
+        }
 
         // Fill in whatever else the connector requires
         for field in &options.connector.required_configs {
@@ -219,6 +241,15 @@ impl TerraformGenerator {
             .map_err(|e| ConnectUtilError::Terraform(format!("Failed to serialize HCL: {}", e)))?;
 
         Ok(hcl_string)
+    }
+
+    /// True when the connector's catalog documents the option.
+    fn documents(connector: &ConnectorDefinition, name: &str) -> bool {
+        connector
+            .required_configs
+            .iter()
+            .chain(&connector.optional_configs)
+            .any(|field| field.name == name)
     }
 
     /// Connectors have many optional secrets (TLS keys, alternative credentials). For connectors in
