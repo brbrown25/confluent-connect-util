@@ -1,0 +1,39 @@
+name: Generated Terraform
+
+# Checks generated configurations against the real Confluent provider.
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "Cargo.*", "scripts/**", ".github/workflows/terraform.yml"]
+  pull_request:
+    paths: ["src/**", "Cargo.*", "scripts/**", ".github/workflows/terraform.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: terraform validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_wrapper: false
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Validate every generated connector
+        run: scripts/terraform-validate-generated.sh target/debug/connect-util

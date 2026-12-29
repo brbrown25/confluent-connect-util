@@ -7,11 +7,12 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// Generates the body for `POST /connectors` on a Connect worker. Without topics, a sink gets a
-/// placeholder for them.
+/// placeholder for them. `settings` replace the generated values.
 pub fn generate(
     name: &str,
     connector: &ConnectorDefinition,
     topics: &[String],
+    settings: &[(String, String)],
 ) -> Result<String, ConnectUtilError> {
     let mut config = Map::new();
     let mut set = |key: &str, value: String| {
@@ -34,6 +35,10 @@ pub fn generate(
         if field.name != "name" {
             set(&field.name, placeholder_for(field));
         }
+    }
+
+    for (key, value) in settings {
+        config.insert(key.clone(), Value::String(value.clone()));
     }
 
     let mut body = Map::new();
@@ -155,7 +160,7 @@ mod tests {
         let class = "io.confluent.connect.jdbc.JdbcSinkConnector";
         let sink = ConnectorDefinition::get_platform_connector(Platform::Oss, class).unwrap();
         let topics = |topics: &[String]| {
-            let configs = parse(&generate("a", &sink, topics).unwrap()).unwrap();
+            let configs = parse(&generate("a", &sink, topics, &[]).unwrap()).unwrap();
             configs[0].config["topics"].clone()
         };
         assert_eq!(topics(&["a".to_string(), "b".to_string()]), "a,b");
@@ -194,7 +199,7 @@ mod tests {
     fn generated_configuration_is_valid_for_every_connector() {
         for connector in ConnectorDefinition::get_platform_connectors(Platform::Oss) {
             let class = &connector.connector_class;
-            let parsed = parse(&generate("my-connector", &connector, &[]).unwrap()).unwrap();
+            let parsed = parse(&generate("my-connector", &connector, &[], &[]).unwrap()).unwrap();
             assert_eq!(parsed[0].name, "my-connector");
             assert_eq!(&parsed[0].connector_class, class);
 

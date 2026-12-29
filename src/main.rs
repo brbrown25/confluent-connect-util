@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use connect_util::{
     app::ConnectUtilApp,
     error::ConnectUtilError,
-    types::{ConnectorOptions, Platform},
+    types::{ConnectorOptions, DataFormat, Platform},
 };
 use std::process::ExitCode;
 use tracing::{info, level_filters::LevelFilter};
@@ -26,15 +26,43 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Generate Terraform configuration interactively
+    /// Generate Terraform configuration interactively, or from options
     Generate {
         /// Connector name (optional - will prompt if not provided)
         #[arg(short, long)]
         name: Option<String>,
 
-        /// Output file path (optional - will prompt if not provided)
+        /// Output file path (optional - prints to stdout if not provided)
         #[arg(short, long)]
         output: Option<String>,
+
+        /// Replace the output file if it exists
+        #[arg(long, requires = "output")]
+        force: bool,
+
+        /// Connector class, as shown by `list-plugins`. Nothing is asked if this is given
+        #[arg(long, value_name = "CLASS", requires = "name")]
+        connector: Option<String>,
+
+        /// Topics for a sink, separated by commas
+        #[arg(long, value_delimiter = ',')]
+        topics: Vec<String>,
+
+        /// Input data format
+        #[arg(long, value_enum, value_name = "FORMAT", ignore_case = true)]
+        input_format: Option<DataFormat>,
+
+        /// Output data format
+        #[arg(long, value_enum, value_name = "FORMAT", ignore_case = true)]
+        output_format: Option<DataFormat>,
+
+        /// Set an option. A value like `var.name` or `local.name` becomes a Terraform reference
+        #[arg(long = "set", value_name = "NAME=VALUE", value_parser = parse_setting)]
+        settings: Vec<(String, String)>,
+
+        /// Also write the provider requirement and variables, and use variables for secrets
+        #[arg(long)]
+        standalone: bool,
     },
 
     /// Validate a connector configuration
@@ -62,6 +90,16 @@ enum Commands {
         #[arg(long)]
         allow_removals: bool,
     },
+}
+
+/// Splits `name=value` at the first `=`
+fn parse_setting(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((name, value)) if !name.trim().is_empty() => {
+            Ok((name.trim().to_string(), value.to_string()))
+        }
+        _ => Err("expected NAME=VALUE".to_string()),
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -94,10 +132,30 @@ async fn run(cli: Cli) -> Result<(), ConnectUtilError> {
         .with_strict(cli.strict);
 
     match cli.command {
-        Commands::Generate { name, output } => {
-            info!("Starting interactive Terraform generation");
-            let options = ConnectorOptions { name, output };
-            app.generate_terraform_interactive(options).await?;
+        Commands::Generate {
+            name,
+            output,
+            force,
+            connector,
+            topics,
+            input_format,
+            output_format,
+            settings,
+            standalone,
+        } => {
+            info!("Generating a configuration");
+            app.generate(ConnectorOptions {
+                name,
+                output,
+                force,
+                connector,
+                topics,
+                input_format,
+                output_format,
+                settings,
+                standalone,
+            })
+            .await?;
         }
 
         Commands::Validate { config_file } => {
@@ -140,7 +198,7 @@ mod tests {
         .unwrap();
 
         match cli.command {
-            Commands::Generate { name, output } => {
+            Commands::Generate { name, output, .. } => {
                 assert_eq!(name, Some("test-connector".to_string()));
                 assert_eq!(output, Some("test-output.tf".to_string()));
             }
@@ -153,11 +211,56 @@ mod tests {
         let cli = Cli::try_parse_from(["connect-util", "generate"]).unwrap();
 
         match cli.command {
-            Commands::Generate { name, output } => {
+            Commands::Generate { name, output, .. } => {
                 assert_eq!(name, None);
                 assert_eq!(output, None);
             }
             _ => panic!("Expected Generate command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_generate_without_prompts() {
+        let cli = Cli::try_parse_from([
+            "connect-util",
+            "generate",
+            "--name=a",
+            "--connector=S3_SINK",
+            "--topics=a,b",
+            "--input-format=avro",
+            "--output-format=JSON_SR",
+            "--set=path.format='d'=YYYY",
+            "--set",
+            "tasks.max=2",
+        ])
+        .unwrap();
+        let Commands::Generate {
+            topics,
+            input_format,
+            output_format,
+            settings,
+            ..
+        } = cli.command
+        else {
+            panic!("Expected Generate command")
+        };
+        assert_eq!(topics, ["a", "b"]);
+        assert_eq!(input_format, Some(DataFormat::Avro));
+        assert_eq!(output_format, Some(DataFormat::JsonSr));
+        assert_eq!(
+            settings[0],
+            ("path.format".to_string(), "'d'=YYYY".to_string())
+        );
+        assert_eq!(settings.len(), 2);
+
+        for bad in [
+            vec!["--connector=S3_SINK"],
+            vec!["--name=a", "--force"],
+            vec!["--name=a", "--set=x"],
+            vec!["--name=a", "--input-format=xml"],
+        ] {
+            let args = ["connect-util", "generate"].into_iter().chain(bad.clone());
+            assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
         }
     }
 
@@ -276,7 +379,7 @@ mod tests {
         .unwrap();
 
         match cli.command {
-            Commands::Generate { name, output } => {
+            Commands::Generate { name, output, .. } => {
                 assert_eq!(name, Some("test-connector".to_string()));
                 assert_eq!(output, Some("test.tf".to_string()));
             }
