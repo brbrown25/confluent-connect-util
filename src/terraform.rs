@@ -113,23 +113,25 @@ impl TerraformGenerator {
         // Fill in whatever else the connector requires
         for field in &options.connector.required_configs {
             let key = Self::make_object_key(&field.name);
-            if !config_nonsensitive_obj.contains_key(&key)
-                && !["output.data.format", "tasks.max"].contains(&field.name.as_str())
-            {
+            if !config_nonsensitive_obj.contains_key(&key) && field.name != "tasks.max" {
                 config_nonsensitive_obj.insert(key, Expression::String(placeholder_for(field)));
             }
         }
 
-        // Add output data format
-        let output_format = options
-            .output_data_format
-            .as_ref()
-            .unwrap_or(&DataFormat::Avro);
-        let output_format_expr = Self::data_format_to_expression(output_format);
-        config_nonsensitive_obj.insert(
-            Self::make_object_key("output.data.format"),
-            output_format_expr,
-        );
+        // Data formats: the chosen one, else the documented default or a placeholder
+        for (name, chosen) in [
+            ("input.data.format", &options.input_data_format),
+            ("output.data.format", &options.output_data_format),
+        ] {
+            if let Some(field) = options.connector.option(name) {
+                let value = match chosen {
+                    Some(format) => format.to_terraform_value().to_string(),
+                    None => placeholder_for(field),
+                };
+                config_nonsensitive_obj
+                    .insert(Self::make_object_key(name), Expression::String(value));
+            }
+        }
         config_nonsensitive_obj.insert(
             Self::make_object_key("tasks.max"),
             Expression::String("1".to_string()),
@@ -507,14 +509,17 @@ impl TerraformGenerator {
                     Self::make_object_key("flush.size"),
                     Expression::String("100000".to_string()),
                 );
-                config_obj.insert(
-                    Self::make_object_key("compression.codec"),
-                    Expression::String("PARQUET - gzip".to_string()),
-                );
-                config_obj.insert(
-                    Self::make_object_key("s3.compression.level"),
-                    Expression::String("6".to_string()),
-                );
+                // This codec only works with Parquet output
+                if options.output_data_format == Some(DataFormat::Parquet) {
+                    config_obj.insert(
+                        Self::make_object_key("compression.codec"),
+                        Expression::String("PARQUET - gzip".to_string()),
+                    );
+                    config_obj.insert(
+                        Self::make_object_key("s3.compression.level"),
+                        Expression::String("6".to_string()),
+                    );
+                }
                 config_obj.insert(
                     Self::make_object_key("s3.part.size"),
                     Expression::String("5242880".to_string()),
@@ -744,6 +749,63 @@ impl TerraformGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn generate(class: &str, topics: &[&str], formats: [Option<DataFormat>; 2]) -> String {
+        let [input_data_format, output_data_format] = formats;
+        TerraformGenerator
+            .generate_connector_config(TerraformConfigOptions {
+                connector_name: "a".to_string(),
+                connector: ConnectorDefinition::get_connector_by_name(class).unwrap(),
+                topics: topics.iter().map(|topic| topic.to_string()).collect(),
+                input_data_format,
+                output_data_format,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn answers_are_used_and_skipped_ones_become_placeholders() {
+        let answered = generate(
+            "S3_SINK",
+            &["orders", "users"],
+            [Some(DataFormat::Avro), Some(DataFormat::Parquet)],
+        );
+        for part in [
+            "topics = join(\",\", [",
+            "\"orders\"",
+            "\"input.data.format\" = \"AVRO\"",
+            "\"output.data.format\" = \"PARQUET\"",
+            "\"compression.codec\" = \"PARQUET - gzip\"",
+        ] {
+            assert!(answered.contains(part), "{part} not in {answered}");
+        }
+
+        let skipped = generate("S3_SINK", &[], [None, None]);
+        for part in [
+            "topics = \"<REPLACE_WITH_TOPIC_NAME>\"",
+            // The documented default
+            "\"input.data.format\" = \"JSON\"",
+            "\"output.data.format\" = \"<REPLACE_WITH_OUTPUT_DATA_FORMAT>\"",
+        ] {
+            assert!(skipped.contains(part), "{part} not in {skipped}");
+        }
+        assert!(!skipped.contains("compression.codec"));
+    }
+
+    #[test]
+    fn data_formats_are_only_written_if_the_connector_has_them() {
+        for connector in ConnectorDefinition::get_all_connectors() {
+            let terraform = generate(&connector.name, &[], [None, None]);
+            for name in ["input.data.format", "output.data.format"] {
+                assert_eq!(
+                    terraform.contains(&format!("\"{name}\" =")),
+                    connector.option(name).is_some(),
+                    "{} {name}",
+                    connector.name
+                );
+            }
+        }
+    }
     use crate::types::{ConnectorDefinition, ConnectorType};
 
     fn create_test_connector() -> ConnectorDefinition {

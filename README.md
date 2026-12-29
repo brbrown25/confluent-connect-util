@@ -105,9 +105,14 @@ The tool will guide you through:
 1. Entering the connector name
 2. Selecting the connector type (source or sink)
 3. Choosing the connector (type to search)
+4. Entering topics, for sinks
+5. Choosing the input and output data formats, if the connector has them (Confluent Cloud only)
+
+You can skip topics and formats. A skipped format uses the documented default if there is one.
+Everything else that is left open becomes a placeholder.
 
 The result is printed, or written to the file given with `--output`. Replace each `<REPLACE_WITH_...>`
-placeholder, and add the topics, credentials and other options your connector needs.
+placeholder, and add the credentials and other options your connector needs.
 
 #### Generate with Command-Line Arguments
 
@@ -237,7 +242,7 @@ resource "confluent_connector" "my_connector" {
     "connector.class" = "S3_SINK"
     name = "my-connector"
     "kafka.auth.mode" = "SERVICE_ACCOUNT"
-    topics = "<REPLACE_WITH_TOPIC_NAME>"
+    topics = join(",", ["orders", "users"])
     "s3.bucket.name" = "<REPLACE_WITH_BUCKET_NAME>"
     "input.data.format" = "AVRO"
     "output.data.format" = "AVRO"
@@ -508,7 +513,8 @@ The generated Terraform uses direct `confluent_connector` resources with:
 - **Kafka Cluster**: Block with `id` attribute (`var.kafka_cluster.id`)
 - **Config Maps**: Separate `config_sensitive` and `config_nonsensitive` maps
 - **Lifecycle**: Automatic ignore_changes for auto-managed Confluent Cloud attributes
-- **Topics**: A placeholder in `topics` for sinks
+- **Topics**: `join(",", [...])` with the topics you enter for a sink, or a placeholder
+- **Data Formats**: The formats you choose, the documented default, or a placeholder
 
 ## Security Considerations
 

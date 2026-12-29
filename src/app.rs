@@ -3,7 +3,7 @@ use crate::kafka_connect;
 use crate::smt::{self, SmtContext};
 use crate::terraform::TerraformGenerator;
 use crate::types::{
-    ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, Platform,
+    ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, DataFormat, Platform,
     TerraformConfigOptions,
 };
 use crate::validation::{is_unresolved, Report};
@@ -195,27 +195,37 @@ impl ConnectUtilApp {
 
         let selected_connector = &available_connectors[selection];
 
-        // Step 5: Generate the configuration
+        // Step 5: Topics and data formats, all of which can be skipped
+        let takes_topics = match self.platform {
+            Platform::Cloud => selected_connector.option("topics").is_some(),
+            Platform::Oss => connector_type_enum == ConnectorType::Sink,
+        };
+        let topics = if takes_topics {
+            prompt_topics()?
+        } else {
+            vec![]
+        };
+
+        // Step 6: Generate the configuration
         let (kind, output) = match self.platform {
             Platform::Cloud => {
-                // Topics can be manually specified in the generated Terraform
                 let terraform_options = TerraformConfigOptions {
                     connector_name,
                     connector: selected_connector.clone(),
-                    topics: vec![],
-                    input_data_format: None,
-                    output_data_format: None,
+                    topics,
+                    input_data_format: prompt_format(selected_connector, "input")?,
+                    output_data_format: prompt_format(selected_connector, "output")?,
                 };
                 let output = TerraformGenerator.generate_connector_config(terraform_options)?;
                 ("Terraform", output)
             }
             Platform::Oss => (
                 "Kafka Connect",
-                kafka_connect::generate(&connector_name, selected_connector)?,
+                kafka_connect::generate(&connector_name, selected_connector, &topics)?,
             ),
         };
 
-        // Step 6: Output configuration
+        // Step 7: Output configuration
         if let Some(output_path) = options.output {
             std::fs::write(&output_path, &output)?;
             println!("✅ {} configuration written to: {}", kind, output_path);
@@ -862,6 +872,63 @@ impl ConnectUtilApp {
 
         Ok(())
     }
+}
+
+/// Asks for topics. An empty answer leaves a placeholder.
+#[cfg(not(tarpaulin_include))]
+fn prompt_topics() -> Result<Vec<String>, ConnectUtilError> {
+    let answer: String = Input::with_theme(&ColorfulTheme::default())
+        .with_prompt("Topics, separated by commas (leave empty to fill in later)")
+        .allow_empty(true)
+        .validate_with(|answer: &String| parse_topics(answer).map(|_| ()))
+        .interact_text()
+        .map_err(|e| ConnectUtilError::Config(format!("Failed to get topics: {e}")))?;
+    parse_topics(&answer).map_err(ConnectUtilError::UserInput)
+}
+
+/// Asks for the input or output data format, if the connector has that option.
+#[cfg(not(tarpaulin_include))]
+fn prompt_format(
+    connector: &ConnectorDefinition,
+    direction: &str,
+) -> Result<Option<DataFormat>, ConnectUtilError> {
+    let Some(field) = connector.option(&format!("{direction}.data.format")) else {
+        return Ok(None);
+    };
+    let mut formats = DataFormat::choices(field);
+    let skip = match &field.default_value {
+        Some(default) => format!("Skip (use the default, {default})"),
+        None => "Skip (fill in later)".to_string(),
+    };
+    let items = std::iter::once(skip).chain(
+        formats
+            .iter()
+            .map(|format| format.to_terraform_value().to_string()),
+    );
+    let selection = Select::with_theme(&ColorfulTheme::default())
+        .with_prompt(format!("Select {direction} data format"))
+        .items(items)
+        .default(0)
+        .interact()
+        .map_err(|e| ConnectUtilError::Config(format!("Failed to select data format: {e}")))?;
+    Ok((selection > 0).then(|| formats.remove(selection - 1)))
+}
+
+/// Splits a comma-separated list of topics and checks the names against Kafka's rules.
+fn parse_topics(answer: &str) -> Result<Vec<String>, String> {
+    let mut topics: Vec<String> = Vec::new();
+    for topic in answer.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+        if topic.len() > 249 || topic == "." || topic == ".." || !topic.chars().all(allowed) {
+            return Err(format!(
+                "'{topic}' is not a valid topic name. Use up to 249 letters, digits, '.', '_' and '-'"
+            ));
+        }
+        if !topics.iter().any(|seen| seen == topic) {
+            topics.push(topic.to_string());
+        }
+    }
+    Ok(topics)
 }
 
 fn print_report(
@@ -2392,6 +2459,15 @@ resource "confluent_connector" "{name}" {{
     "quickstart"         = "ORDERS"
     "tasks.max"          = "1"
   }"#;
+
+    #[test]
+    fn test_parse_topics() {
+        assert_eq!(parse_topics(" a, b.c ,,a ").unwrap(), ["a", "b.c"]);
+        assert!(parse_topics("").unwrap().is_empty());
+        for bad in ["a b", "..", "a,\"x\"", "${x}", &"a".repeat(250)] {
+            assert!(parse_topics(bad).is_err(), "{bad}");
+        }
+    }
 
     #[tokio::test]
     async fn test_strict_fails_when_a_connector_is_skipped() {

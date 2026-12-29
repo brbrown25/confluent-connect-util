@@ -6,8 +6,13 @@ use crate::validation::{is_unresolved, Report};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-/// Generates the body for `POST /connectors` on a Connect worker.
-pub fn generate(name: &str, connector: &ConnectorDefinition) -> Result<String, ConnectUtilError> {
+/// Generates the body for `POST /connectors` on a Connect worker. Without topics, a sink gets a
+/// placeholder for them.
+pub fn generate(
+    name: &str,
+    connector: &ConnectorDefinition,
+    topics: &[String],
+) -> Result<String, ConnectUtilError> {
     let mut config = Map::new();
     let mut set = |key: &str, value: String| {
         // `connector.class` and friends come first and are not overwritten by the option loop.
@@ -16,7 +21,14 @@ pub fn generate(name: &str, connector: &ConnectorDefinition) -> Result<String, C
     set("connector.class", connector.connector_class.clone());
     set("tasks.max", "1".to_string());
     if connector.connector_type == ConnectorType::Sink {
-        set("topics", placeholder("topics"));
+        set(
+            "topics",
+            if topics.is_empty() {
+                placeholder("topics")
+            } else {
+                topics.join(",")
+            },
+        );
     }
     for field in &connector.required_configs {
         if field.name != "name" {
@@ -138,6 +150,18 @@ mod tests {
     use super::*;
     use crate::types::Platform;
 
+    #[test]
+    fn topics_are_joined_or_left_as_a_placeholder() {
+        let class = "io.confluent.connect.jdbc.JdbcSinkConnector";
+        let sink = ConnectorDefinition::get_platform_connector(Platform::Oss, class).unwrap();
+        let topics = |topics: &[String]| {
+            let configs = parse(&generate("a", &sink, topics).unwrap()).unwrap();
+            configs[0].config["topics"].clone()
+        };
+        assert_eq!(topics(&["a".to_string(), "b".to_string()]), "a,b");
+        assert_eq!(topics(&[]), "<REPLACE_WITH_TOPICS>");
+    }
+
     fn framework(connector_type: ConnectorType, props: &[(&str, &str)]) -> Vec<String> {
         let config = props
             .iter()
@@ -170,7 +194,7 @@ mod tests {
     fn generated_configuration_is_valid_for_every_connector() {
         for connector in ConnectorDefinition::get_platform_connectors(Platform::Oss) {
             let class = &connector.connector_class;
-            let parsed = parse(&generate("my-connector", &connector).unwrap()).unwrap();
+            let parsed = parse(&generate("my-connector", &connector, &[]).unwrap()).unwrap();
             assert_eq!(parsed[0].name, "my-connector");
             assert_eq!(&parsed[0].connector_class, class);
 
