@@ -2,14 +2,18 @@
 
 ## With a Package Manager
 
-These work from version 0.1.0:
-
 ```bash
+# macOS and Linux, with Homebrew
+brew install brbrown25/tap/connect-util
+
 # Windows, with Scoop
 scoop install https://github.com/brbrown25/confluent-connect-util/releases/latest/download/connect-util.json
 
+# Any platform, with Rust 1.85 or later; builds from crates.io
+cargo install --locked connect-util
+
 # Any platform with cargo-binstall; downloads a release instead of building
-cargo binstall --git https://github.com/brbrown25/confluent-connect-util connect-util
+cargo binstall connect-util
 
 # Container image, for amd64 and arm64
 docker run --rm -v "$PWD:/work" ghcr.io/brbrown25/connect-util validate .
@@ -43,7 +47,8 @@ add the folder with `connect-util.exe` to your `PATH`.
 
 ## Shell Completions
 
-`connect-util completions <shell>` prints a completion script for bash, zsh, fish, PowerShell or elvish:
+Homebrew sets these up for bash, zsh and fish. Otherwise, `connect-util completions <shell>` prints a
+completion script for bash, zsh, fish, PowerShell or elvish:
 
 ```bash
 connect-util completions zsh > "${fpath[1]}/_connect-util"
