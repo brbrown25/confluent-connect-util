@@ -439,6 +439,9 @@ impl ConnectUtilApp {
             )),
         }
 
+        report
+            .warnings
+            .extend(hardcoded_secret_warnings(config, definition));
         let connector_type = definition.map(|definition| &definition.connector_type);
         match self.platform {
             Platform::Cloud => {
@@ -1135,6 +1138,44 @@ fn unknown_connector_message(class: &str) -> String {
         ),
         None => format!("Unknown connector: {}", class),
     }
+}
+
+/// Warn about literal secrets without ever including the value in the message.
+fn hardcoded_secret_warnings(
+    config: &ConnectorConfig,
+    definition: Option<&ConnectorDefinition>,
+) -> Vec<String> {
+    let is_literal = |value: &str| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && !trimmed.contains("<REPLACE_WITH_") && !is_unresolved(trimmed)
+    };
+    let advice = "Use a Terraform variable (var.*) or a config provider such as ${file:...}";
+    let mut warnings = Vec::new();
+    for (name, value) in &config.sensitive_config {
+        if is_literal(value) {
+            warnings.push(format!(
+                "Sensitive configuration '{name}' has a hard-coded value. {advice}"
+            ));
+        }
+    }
+    for (name, value) in &config.config {
+        let looks_secret = match definition {
+            Some(definition) => definition
+                .sensitive_configs
+                .iter()
+                .any(|secret| secret == name),
+            None => {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("password") || lower.contains("secret")
+            }
+        };
+        if looks_secret && is_literal(value) {
+            warnings.push(format!(
+                "Option '{name}' looks like a hard-coded secret. {advice}"
+            ));
+        }
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -2975,5 +3016,101 @@ resource "confluent_connector" "{name}" {{
             report.errors.iter().filter(|e| *e == missing_name).count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn hardcoded_password_in_json_config_gives_warning_without_value() {
+        let app = ConnectUtilApp::new()
+            .await
+            .unwrap()
+            .with_platform(Platform::Oss);
+        let class = "io.confluent.connect.jdbc.JdbcSinkConnector";
+        let definition = ConnectorDefinition::get_platform_connector(Platform::Oss, class).unwrap();
+        let mut values: HashMap<String, String> = definition
+            .required_configs
+            .iter()
+            .map(|field| (field.name.clone(), "${var.value}".to_string()))
+            .collect();
+        values.insert("connector.class".to_string(), class.to_string());
+        values.insert("name".to_string(), "jdbc".to_string());
+        values.insert(
+            "connection.password".to_string(),
+            "PlaintextSecret123".to_string(),
+        );
+        let config = ConnectorConfig {
+            name: "jdbc".to_string(),
+            connector_class: class.to_string(),
+            config: values.clone(),
+            sensitive_config: HashMap::new(),
+        };
+        let report = app.check_config(&config, Some(&definition), false);
+        let warnings = report.warnings.join("\n");
+        assert!(warnings.contains("connection.password"), "{warnings}");
+        assert!(
+            warnings.contains("var.*") && warnings.contains("${file:"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("PlaintextSecret123"), "{warnings}");
+
+        values.insert(
+            "connection.password".to_string(),
+            "${file:/secrets:password}".to_string(),
+        );
+        let config = ConnectorConfig {
+            name: "jdbc".to_string(),
+            connector_class: class.to_string(),
+            config: values,
+            sensitive_config: HashMap::new(),
+        };
+        let warnings = app
+            .check_config(&config, Some(&definition), false)
+            .warnings
+            .join("\n");
+        assert!(!warnings.contains("connection.password"), "{warnings}");
+    }
+
+    #[tokio::test]
+    async fn hardcoded_value_in_sensitive_block_gives_warning_without_value() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let definition = ConnectorDefinition::get_connector_by_name("PostgresSink").unwrap();
+        let mut values: HashMap<String, String> = definition
+            .required_configs
+            .iter()
+            .map(|field| (field.name.clone(), "${var.value}".to_string()))
+            .collect();
+        values.insert("connector.class".to_string(), "PostgresSink".to_string());
+        values.insert("name".to_string(), "pg".to_string());
+        let config = ConnectorConfig {
+            name: "pg".to_string(),
+            connector_class: "PostgresSink".to_string(),
+            config: values.clone(),
+            sensitive_config: HashMap::from([(
+                "connection.password".to_string(),
+                "SensitiveLiteral456".to_string(),
+            )]),
+        };
+        let report = app.check_config(&config, Some(&definition), false);
+        let warnings = report.warnings.join("\n");
+        assert!(warnings.contains("connection.password"), "{warnings}");
+        assert!(
+            warnings.contains("var.*") && warnings.contains("${file:"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("SensitiveLiteral456"), "{warnings}");
+
+        let config = ConnectorConfig {
+            name: "pg".to_string(),
+            connector_class: "PostgresSink".to_string(),
+            config: values,
+            sensitive_config: HashMap::from([(
+                "connection.password".to_string(),
+                "${var.password}".to_string(),
+            )]),
+        };
+        let warnings = app
+            .check_config(&config, Some(&definition), false)
+            .warnings
+            .join("\n");
+        assert!(!warnings.contains("connection.password"), "{warnings}");
     }
 }
