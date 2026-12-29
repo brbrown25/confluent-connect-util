@@ -1846,11 +1846,9 @@ resource "confluent_connector" "test" {
         assert!(result.is_ok());
         let terraform = result.unwrap();
 
-        // Check that topic.prefix is used for CDC connectors
+        // Check that topic.prefix is used for CDC connectors; it does not document `topics`.
         assert!(terraform.contains("\"topic.prefix\" = \"<REPLACE_WITH_TOPIC_PREFIX>\""));
-        assert!(terraform.contains("join(\",\", ["));
-        assert!(terraform.contains("\"topic1\""));
-        assert!(terraform.contains("\"topic2\""));
+        assert!(!terraform.contains("join(\",\", ["));
     }
 
     #[tokio::test]
@@ -2360,6 +2358,58 @@ resource "confluent_connector" "c" {{
                 .contains("--platform oss")
         );
         assert_eq!(unknown_connector_message("Nope"), "Unknown connector: Nope");
+    }
+
+    #[tokio::test]
+    async fn test_generated_terraform_uses_only_documented_options() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let mut problems = Vec::new();
+        for connector in ConnectorDefinition::get_all_connectors() {
+            let terraform = TerraformGenerator
+                .generate_connector_config(TerraformConfigOptions {
+                    connector_name: "my-connector".to_string(),
+                    connector: connector.clone(),
+                    topics: vec![],
+                    input_data_format: None,
+                    output_data_format: None,
+                })
+                .unwrap();
+            let configs = app.parse_terraform_configs(&terraform).unwrap();
+            let config = &configs[0].config;
+            let documented: Vec<&str> = connector
+                .required_configs
+                .iter()
+                .chain(&connector.optional_configs)
+                .map(|field| field.name.as_str())
+                .collect();
+            for key in config.keys() {
+                if [
+                    "connector.class",
+                    "name",
+                    "kafka.auth.mode",
+                    "kafka.deployment.type",
+                ]
+                .contains(&key.as_str())
+                {
+                    continue;
+                }
+                if !documented.contains(&key.as_str()) {
+                    problems.push(format!("{}: {key}", connector.name));
+                }
+            }
+            if connector.name == "S3_SINK" {
+                assert!(config.contains_key("output.data.format"));
+                assert!(!config.contains_key("compression.codec"));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "{}",
+            problems.iter().take(20).cloned().collect::<Vec<_>>().join(
+                "
+"
+            )
+        );
     }
 
     #[tokio::test]
