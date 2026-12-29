@@ -847,8 +847,9 @@ impl ConnectUtilApp {
                 "source" => ConnectorType::Source,
                 "sink" => ConnectorType::Sink,
                 _ => {
-                    println!("❌ Invalid filter type. Use 'source' or 'sink'");
-                    return Ok(());
+                    return Err(ConnectUtilError::Config(
+                        "Invalid filter type. Use 'source' or 'sink'".to_string(),
+                    ));
                 }
             };
             all_connectors
@@ -1719,7 +1720,8 @@ resource "confluent_connector" "test" {
     async fn test_list_plugins_invalid_filter() {
         let mut app = ConnectUtilApp::new().await.unwrap();
         let result = app.list_plugins(Some("invalid".to_string())).await;
-        assert!(result.is_ok());
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Invalid filter type"));
     }
 
     #[tokio::test]
