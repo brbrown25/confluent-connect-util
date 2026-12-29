@@ -8,6 +8,7 @@ on:
   # Auto-merged Dependabot updates do not trigger the push run, so test main in full every week.
   schedule:
     - cron: "0 6 * * 3"
+  # Also started by workflows that open pull requests, since GITHUB_TOKEN cannot trigger it there.
   workflow_dispatch:
 
 permissions:
@@ -55,7 +56,7 @@ jobs:
     strategy:
       matrix:
         # macOS jobs often never get a runner, which blocks pull requests, so they run only on main.
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ fromJSON(github.ref == 'refs/heads/main' && '["ubuntu-latest", "macos-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         rust: [stable]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
