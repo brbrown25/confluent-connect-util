@@ -43,16 +43,16 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             packages: musl-tools
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
+          # One job for both, because macOS runners are often in short supply.
+          - target: aarch64-apple-darwin,x86_64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           - target: aarch64-pc-windows-msvc
             os: windows-latest
     env:
-      TARGET: ${{ matrix.target }}
+      # One target, or several separated by commas
+      TARGETS: ${{ matrix.target }}
       PACKAGES: ${{ matrix.packages }}
     defaults:
       run:
@@ -76,17 +76,21 @@ jobs:
 
       # No cache here: a release must not contain anything another workflow run left behind.
       - name: Build
-        run: cargo build --release --locked --target "$TARGET"
+        run: |
+          for target in ${TARGETS//,/ }; do
+            cargo build --release --locked --target "$target"
+          done
 
       - name: Create archive
         run: |
-          name="connect-util-$TAG-$TARGET"
-          cd "target/$TARGET/release"
-          if [[ "$TARGET" == *windows* ]]; then
-            7z a "$GITHUB_WORKSPACE/$name.zip" connect-util.exe
-          else
-            tar czf "$GITHUB_WORKSPACE/$name.tar.gz" connect-util
-          fi
+          for target in ${TARGETS//,/ }; do
+            name="connect-util-$TAG-$target"
+            if [[ "$target" == *windows* ]]; then
+              (cd "target/$target/release" && 7z a "$GITHUB_WORKSPACE/$name.zip" connect-util.exe)
+            else
+              tar czf "$GITHUB_WORKSPACE/$name.tar.gz" -C "target/$target/release" connect-util
+            fi
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
