@@ -1,11 +1,14 @@
 pub mod app;
 pub mod connectors;
 pub mod error;
+pub mod files;
 pub mod kafka_connect;
+pub mod report;
 pub mod smt;
 #[cfg(feature = "sync")]
 pub mod sync;
 pub mod terraform;
+pub mod terraform_json;
 pub mod types;
 pub mod validation;
 

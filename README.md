@@ -141,11 +141,16 @@ An existing output file is only replaced with `--force`.
 
 #### Validate Connector Configuration
 
-Validate an existing Terraform connector configuration:
+Validate files, or every connector in a directory:
 
 ```bash
-connect-util validate --config-file connector.tf
+connect-util validate connector.tf
+connect-util validate infrastructure/
+cat connector.tf | connect-util validate -
 ```
+
+Both `.tf` and `.tf.json` files work. In a directory, files without connectors are ignored, as are hidden
+directories such as `.terraform`. Give `--skip-unrelated` to ignore single files without connectors too.
 
 The validation checks:
 - Connector configuration structure (required fields, sensitive fields)
@@ -153,12 +158,15 @@ The validation checks:
 - Connector-specific configuration requirements
 - Single Message Transforms (SMTs) and predicates
 
-Configuration errors are printed, but the command still exits with 0. Add `--strict` to exit with an
-error instead, for example in CI:
+Files that cannot be read are always an error. Problems with a connector are printed, but the command still
+exits with 0. Add `--strict` to exit with an error instead, for example in CI:
 
 ```bash
-connect-util validate --config-file connector.tf --strict
+connect-util validate connector.tf --strict
 ```
+
+For other tools, use `--format json` or `--format sarif`. Both include line numbers. GitHub and other code
+scanning services show SARIF results on pull requests.
 
 Terraform references such as `var.topic` count as set, but their values cannot be checked. Lists
 written as `join(",", ["topic1", "topic2"])` are read and checked.
@@ -189,7 +197,7 @@ Connect REST API instead of Terraform:
 ```bash
 connect-util list-plugins --platform oss
 connect-util generate --platform oss --name my-sink --output my-sink.json
-connect-util validate --platform oss --config-file my-sink.json
+connect-util validate --platform oss my-sink.json
 ```
 
 Connectors that are not in the catalog give a warning, and their framework settings and SMTs are still
@@ -223,14 +231,17 @@ connect-util generate --name my-connector --output my-connector.tf
 
 ### `validate`
 
-Validate a connector configuration file.
+Validate connector configurations.
 
 **Options:**
-- `-c, --config-file <CONFIG_FILE>`: Connector configuration file (required)
+- `<PATH>...`: Files or directories, or `-` for standard input
+- `-c, --config-file <CONFIG_FILE>`: The same as giving the file as `<PATH>`
+- `-f, --format <FORMAT>`: `text` (default), `json` or `sarif`
+- `--skip-unrelated`: Ignore files without connectors
 
 **Example:**
 ```bash
-connect-util validate --config-file connector.tf
+connect-util validate connector.tf
 ```
 
 ### `list-plugins`
@@ -555,9 +566,6 @@ Set `RUST_LOG=info` to print logs to stderr.
 
 **Issue**: "Connector plugin not found"
 - **Solution**: Verify the connector name is correct using `connect-util list-plugins`
-
-**Issue**: "Failed to validate Terraform structure"
-- **Solution**: Ensure the Terraform file uses `resource "confluent_connector"` with an `environment` block that has an `id`
 
 ## License
 

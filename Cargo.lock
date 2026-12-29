@@ -213,6 +213,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dialoguer",
+ "hcl-edit",
  "hcl-rs",
  "scraper",
  "serde",

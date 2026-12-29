@@ -1,14 +1,21 @@
 use crate::error::ConnectUtilError;
+use crate::files;
 use crate::kafka_connect;
+use crate::report::{
+    find_key, line_at, line_in_message, option_in, ConnectorResult, FileResult, Finding, Format,
+    Results,
+};
 use crate::smt::{self, SmtContext};
 use crate::terraform::TerraformGenerator;
+use crate::terraform_json;
 use crate::types::{
     ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, DataFormat, Platform,
     TerraformConfigOptions, TerraformExtras,
 };
-use crate::validation::{is_placeholder, is_unresolved, printable, Report};
+use crate::validation::{is_placeholder, is_unresolved, Report};
 use dialoguer::{theme::ColorfulTheme, FuzzySelect, Input, Select};
 use hcl::{expr::TraversalOperator, Body, Expression};
+use hcl_edit::Span;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -21,13 +28,16 @@ const MAX_EXPRESSION_DEPTH: usize = 16;
 struct ParsedTerraform {
     connectors: Vec<ParsedConnector>,
     /// Name of each connector that could not be read, and why.
-    skipped: Vec<(String, &'static str)>,
+    skipped: Vec<(String, &'static str, Place)>,
 }
 
-impl ParsedTerraform {
-    fn skip(&mut self, name: String, reason: &'static str) {
-        self.skipped.push((name, reason));
-    }
+/// Where a connector is in a Terraform file.
+#[derive(Debug, Clone, Default)]
+struct Place {
+    /// Its number among the top-level blocks.
+    block: usize,
+    /// What is wrong with the block around the settings.
+    problem: Option<String>,
 }
 
 #[derive(Debug)]
@@ -35,6 +45,7 @@ struct ParsedConnector {
     config: ConnectorConfig,
     /// Some settings are only known to Terraform, so absent ones cannot be reported as missing.
     partial: bool,
+    place: Place,
 }
 
 /// The settings of a map expression.
@@ -77,6 +88,7 @@ fn parse_hcl(content: &str) -> Result<Body, ConnectUtilError> {
 pub struct ConnectUtilApp {
     platform: Platform,
     strict: bool,
+    skip_unrelated: bool,
 }
 
 impl ConnectUtilApp {
@@ -94,6 +106,12 @@ impl ConnectUtilApp {
     /// Makes `validate_connector` fail when a configuration has errors
     pub fn with_strict(mut self, strict: bool) -> Self {
         self.strict = strict;
+        self
+    }
+
+    /// Leaves out files without connectors instead of treating them as an error
+    pub fn with_skip_unrelated(mut self, skip_unrelated: bool) -> Self {
+        self.skip_unrelated = skip_unrelated;
         self
     }
 
@@ -289,115 +307,245 @@ impl ConnectUtilApp {
         Ok(options)
     }
 
-    /// Validates a connector configuration file: Terraform for Confluent Cloud, JSON for
-    /// self-managed Kafka Connect
+    /// Validates one file or directory, and prints the result for people
+    pub async fn validate_connector(&mut self, path: &str) -> Result<(), ConnectUtilError> {
+        self.validate_paths(&[path.to_string()], Format::Text).await
+    }
+
+    /// Validates files and directories: Terraform for Confluent Cloud, JSON for self-managed
+    /// Kafka Connect. `-` reads standard input.
     ///
-    /// Configuration errors are printed, and only returned as an error in strict mode.
-    pub async fn validate_connector(&mut self, config_file: &str) -> Result<(), ConnectUtilError> {
-        let config_path = Path::new(config_file);
-        if !config_path.exists() {
-            return Err(ConnectUtilError::Config(format!(
-                "Configuration file not found: {}",
-                config_file
-            )));
-        }
+    /// Prints the results. Invalid connectors are only returned as an error in strict mode.
+    pub async fn validate_paths(
+        &mut self,
+        paths: &[String],
+        format: Format,
+    ) -> Result<(), ConnectUtilError> {
+        let results = self.check_paths(paths);
+        print!("{}", results.render(format)?);
+        results.outcome(self.strict)
+    }
 
-        let content = std::fs::read_to_string(config_path)?;
-        let invalid = match self.platform {
-            Platform::Cloud => self.validate_terraform(&content)?,
-            Platform::Oss => self.validate_json(&content)?,
+    /// Validates files and directories without printing anything
+    pub fn check_paths(&self, paths: &[String]) -> Results {
+        let mut results = Results::default();
+        let mut add = |path: &str, content: Result<String, ConnectUtilError>| {
+            let unrelated = content
+                .as_ref()
+                .is_ok_and(|text| !files::mentions_connectors(text, self.platform));
+            if !(self.skip_unrelated && unrelated) {
+                results.files.push(self.check_file(path, content));
+            }
         };
-
-        if self.strict && invalid > 0 {
-            return Err(ConnectUtilError::Validation(format!(
-                "{} connector configuration(s) are invalid",
-                invalid
-            )));
-        }
-        Ok(())
-    }
-
-    /// Validates self-managed connector JSON and returns the number of invalid connectors
-    fn validate_json(&self, content: &str) -> Result<usize, ConnectUtilError> {
-        let connectors: Vec<ParsedConnector> = kafka_connect::parse(content)?
-            .into_iter()
-            .map(|config| ParsedConnector {
-                config,
-                partial: false,
-            })
-            .collect();
-        self.validate_all(&connectors)
-    }
-
-    /// Validates Terraform and returns the number of invalid connectors
-    fn validate_terraform(&self, terraform_content: &str) -> Result<usize, ConnectUtilError> {
-        // Check if the entire file is commented out
-        let all_lines_commented = terraform_content
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .all(|line| line.trim().starts_with('#'));
-
-        if all_lines_commented {
-            println!("✅ File is commented out - no validation needed");
-            println!("📋 Configuration Summary:");
-            println!("  Status: Commented out");
-            println!("  Note: This file contains no active connector configuration");
-            return Ok(0);
-        }
-
-        // Parse the Terraform file to extract all connector configurations
-        let parsed = self.parse_terraform(terraform_content)?;
-        for (name, reason) in &parsed.skipped {
-            println!(
-                "⚠️  Connector '{}' was not checked: {reason}",
-                printable(name)
-            );
-        }
-
-        let invalid = self.validate_all(&parsed.connectors)?;
-
-        // Validate environment-specific Terraform structure
-        self.validate_terraform_structure(terraform_content)?;
-
-        if self.strict && !parsed.skipped.is_empty() {
-            return Err(ConnectUtilError::Validation(format!(
-                "{} connector(s) could not be checked",
-                parsed.skipped.len()
-            )));
-        }
-        Ok(invalid)
-    }
-
-    /// Validates and reports on each connector, and returns how many are invalid
-    fn validate_all(&self, connectors: &[ParsedConnector]) -> Result<usize, ConnectUtilError> {
-        if connectors.is_empty() {
-            return Err(ConnectUtilError::Config(
-                "No connector configurations found in the file.".to_string(),
-            ));
-        }
-
-        println!(
-            "🔍 Found {} connector configuration(s) to validate",
-            connectors.len()
-        );
-
-        let mut invalid = 0;
-        for (index, ParsedConnector { config, partial }) in connectors.iter().enumerate() {
-            println!(
-                "\n--- Validating Connector {} of {} ---",
-                index + 1,
-                connectors.len()
-            );
-
-            let definition =
-                ConnectorDefinition::get_platform_connector(self.platform, &config.connector_class);
-            let report = self.check_config(config, definition.as_ref(), *partial);
-            print_report(config, definition.as_ref(), &report);
-            if !report.is_valid() {
-                invalid += 1;
+        let mut directories = Vec::new();
+        for path in paths {
+            if path == files::STDIN {
+                let content = std::io::read_to_string(std::io::stdin()).map_err(Into::into);
+                add("<stdin>", content);
+            } else if Path::new(path).is_dir() {
+                directories.extend(self.check_directory(path));
+            } else if !Path::new(path).exists() {
+                let error = ConnectUtilError::Config("file not found".to_string());
+                add(path, Err(error));
+            } else {
+                let content = std::fs::read_to_string(path).map_err(Into::into);
+                add(path, content);
             }
         }
-        Ok(invalid)
+        results.files.extend(directories);
+        results
+    }
+
+    fn check_directory(&self, dir: &str) -> Vec<FileResult> {
+        let paths = match files::find(Path::new(dir), self.platform) {
+            Ok(paths) => paths,
+            Err(error) => return vec![unreadable(dir, &error.into())],
+        };
+        let found: Vec<FileResult> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let name = path.to_string_lossy().to_string();
+                let content = std::fs::read_to_string(&path).map_err(ConnectUtilError::from);
+                let relevant = content
+                    .as_ref()
+                    .map_or(true, |text| files::mentions_connectors(text, self.platform));
+                relevant.then(|| self.read_file(&name, content))
+            })
+            .filter(|file| file.error.is_some() || !file.connectors.is_empty())
+            .collect();
+        if found.is_empty() && !self.skip_unrelated {
+            let error = ConnectUtilError::Config("no connector configurations found".to_string());
+            return vec![unreadable(dir, &error)];
+        }
+        found
+    }
+
+    /// Like `read_file`, but it is an error if the file has no connectors.
+    fn check_file(&self, path: &str, content: Result<String, ConnectUtilError>) -> FileResult {
+        let commented_out = content.as_ref().is_ok_and(|content| {
+            let mut lines = content.lines().map(str::trim).filter(|l| !l.is_empty());
+            lines.all(|line| line.starts_with('#') || line.starts_with("//"))
+        });
+        let file = self.read_file(path, content);
+        if file.error.is_none()
+            && file.connectors.is_empty()
+            && !commented_out
+            && !self.skip_unrelated
+        {
+            let error = ConnectUtilError::Config("no connector configurations found".to_string());
+            return unreadable(path, &error);
+        }
+        file
+    }
+
+    fn read_file(&self, path: &str, content: Result<String, ConnectUtilError>) -> FileResult {
+        let connectors = content.and_then(|content| match self.platform {
+            Platform::Cloud => self.check_terraform(path, &content),
+            Platform::Oss => self.check_json(&content),
+        });
+        match connectors {
+            Ok(connectors) => FileResult {
+                path: path.to_string(),
+                error: None,
+                connectors,
+            },
+            Err(error) => unreadable(path, &error),
+        }
+    }
+
+    fn check_json(&self, content: &str) -> Result<Vec<ConnectorResult>, ConnectUtilError> {
+        let configs = kafka_connect::parse(content)?;
+        let mut start = 0;
+        Ok(configs
+            .iter()
+            .map(|config| {
+                // The connectors are in file order, so look for each one after the last.
+                let class = format!("\"{}\"", config.connector_class);
+                let class_at = content[start..].find(&class).map(|at| start + at);
+                let range = if configs.len() == 1 {
+                    (0, content.len())
+                } else {
+                    let end = class_at.map_or(content.len(), |at| at + class.len());
+                    (start, end)
+                };
+                start = range.1.min(content.len());
+                self.check_connector(config, false, None, content, range, None)
+            })
+            .collect())
+    }
+
+    fn check_terraform(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<Vec<ConnectorResult>, ConnectUtilError> {
+        let is_json = files::is_terraform_json(path)
+            || (path == "<stdin>" && content.trim_start().starts_with('{'));
+        let body = if is_json {
+            terraform_json::parse(content)?
+        } else {
+            parse_hcl(content)?
+        };
+        let parsed = self.read_terraform(&body);
+
+        // The position of each top-level block. JSON has none, so look for the resource name.
+        let ranges: Vec<(usize, usize)> = content
+            .parse::<hcl_edit::structure::Body>()
+            .map(|body| {
+                body.blocks()
+                    .map(|block| block.span().map_or((0, 0), |span| (span.start, span.end)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let range = |name: &str, place: &Place| match ranges.get(place.block) {
+            Some(range) if !is_json => *range,
+            _ => {
+                let start = find_key(content, 0, content.len(), name).unwrap_or(0);
+                (start, content.len())
+            }
+        };
+
+        let mut results: Vec<(usize, ConnectorResult)> = Vec::new();
+        for ParsedConnector {
+            config,
+            partial,
+            place,
+        } in &parsed.connectors
+        {
+            let range = range(&config.name, place);
+            let problem = place.problem.as_deref();
+            let line = Some(line_at(content, range.0));
+            results.push((
+                place.block,
+                self.check_connector(config, *partial, problem, content, range, line),
+            ));
+        }
+        for (name, reason, place) in &parsed.skipped {
+            let line = Some(line_at(content, range(name, place).0));
+            let errors = place.problem.iter().map(|problem| Finding {
+                message: problem.clone(),
+                option: None,
+                line,
+            });
+            results.push((
+                place.block,
+                ConnectorResult {
+                    name: name.clone(),
+                    line,
+                    skipped: Some(reason.to_string()),
+                    errors: errors.collect(),
+                    ..ConnectorResult::default()
+                },
+            ));
+        }
+        results.sort_by_key(|(block, _)| *block);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
+    }
+
+    /// Checks one connector, and finds the line of each problem between the offsets in `range`
+    fn check_connector(
+        &self,
+        config: &ConnectorConfig,
+        partial: bool,
+        problem: Option<&str>,
+        content: &str,
+        range: (usize, usize),
+        line: Option<usize>,
+    ) -> ConnectorResult {
+        let definition =
+            ConnectorDefinition::get_platform_connector(self.platform, &config.connector_class);
+        let mut report = self.check_config(config, definition.as_ref(), partial);
+        if let Some(problem) = problem {
+            report.error(problem);
+        }
+
+        let line_of = |key: &str| {
+            find_key(content, range.0, range.1, key).map(|offset| line_at(content, offset))
+        };
+        let line = line.or_else(|| line_of("connector.class"));
+        let findings = |messages: Vec<String>| -> Vec<Finding> {
+            messages
+                .into_iter()
+                .map(|message| {
+                    let options = config.config.keys().chain(config.sensitive_config.keys());
+                    let option = option_in(&message, options).map(str::to_string);
+                    Finding {
+                        // Options from `locals` or `merge` can be outside of the block.
+                        line: option.as_deref().and_then(line_of).or(line),
+                        option,
+                        message,
+                    }
+                })
+                .collect()
+        };
+        ConnectorResult {
+            name: config.name.clone(),
+            class: Some(config.connector_class.clone()),
+            line,
+            skipped: None,
+            errors: findings(report.errors),
+            warnings: findings(report.warnings),
+        }
     }
 
     /// Runs every check on one connector configuration
@@ -532,18 +680,11 @@ impl ConnectUtilApp {
             .collect()
     }
 
-    /// Parses Terraform content and extracts all connector configurations
-    /// Uses hcl-rs to properly parse HCL structure
-    fn parse_terraform(
-        &self,
-        terraform_content: &str,
-    ) -> Result<ParsedTerraform, ConnectUtilError> {
-        // Parse the HCL content
-        let body: Body = parse_hcl(terraform_content)?;
-
-        let locals = locals(&body);
+    /// Extracts all connector configurations
+    fn read_terraform(&self, body: &Body) -> ParsedTerraform {
+        let locals = locals(body);
         let mut parsed = ParsedTerraform::default();
-        for block in body.blocks() {
+        for (index, block) in body.blocks().enumerate() {
             let labels = block.labels();
             let is_module = block.identifier() == "module";
             let name = match (block.identifier(), labels) {
@@ -553,12 +694,28 @@ impl ConnectUtilApp {
                 _ => continue,
             };
             let name = name.as_str().to_string();
+            let structure = if is_module {
+                self.validate_module_block(block.body(), &name)
+            } else {
+                self.validate_resource_block(block.body(), &name)
+            };
+            let place = Place {
+                block: index,
+                problem: structure.err().map(|error| match error {
+                    ConnectUtilError::Config(message) => {
+                        message.trim_start_matches("❌ ").to_string()
+                    }
+                    error => error.to_string(),
+                }),
+            };
             let attribute = |key: &str| block.body().attributes().find(|attr| attr.key() == key);
             let Some(nonsensitive) = attribute("config_nonsensitive") else {
                 // Other modules have nothing to do with connectors. A connector resource without
                 // the attribute is reported by the structure check.
                 if !is_module {
-                    parsed.skip(name, "it has no config_nonsensitive");
+                    parsed
+                        .skipped
+                        .push((name, "it has no config_nonsensitive", place));
                 }
                 continue;
             };
@@ -577,6 +734,7 @@ impl ConnectUtilApp {
                         sensitive_config,
                     },
                     partial: config.partial,
+                    place,
                 }),
                 Some(class) if !is_unresolved(class) => parsed.connectors.push(ParsedConnector {
                     config: ConnectorConfig {
@@ -586,17 +744,25 @@ impl ConnectUtilApp {
                         sensitive_config,
                     },
                     partial: config.partial,
+                    place,
                 }),
-                Some(_) => parsed.skip(name, "connector.class is not a literal value"),
-                None if config.partial => parsed.skip(
+                Some(_) => {
+                    parsed
+                        .skipped
+                        .push((name, "connector.class is not a literal value", place))
+                }
+                None if config.partial => parsed.skipped.push((
                     name,
                     "config_nonsensitive is not a literal map, so connector.class is unknown",
-                ),
-                None => parsed.skip(name, "connector.class is missing"),
+                    place,
+                )),
+                None => parsed
+                    .skipped
+                    .push((name, "connector.class is missing", place)),
             }
         }
 
-        Ok(parsed)
+        parsed
     }
 
     /// Reads the settings of a map expression. Follows `merge(...)` and references to `locals` in
@@ -706,65 +872,6 @@ impl ConnectUtilApp {
                 })
             }
         }
-    }
-
-    fn validate_terraform_structure(
-        &self,
-        terraform_content: &str,
-    ) -> Result<(), ConnectUtilError> {
-        println!("🔍 Validating Terraform structure...");
-
-        // Parse the HCL content to validate structure properly
-        let body: Body = parse_hcl(terraform_content)?;
-
-        // Validate each confluent_connector resource block and module block individually
-        let mut connector_count = 0;
-        let mut module_count = 0;
-        for block in body.blocks() {
-            if block.identifier() == "resource" {
-                let labels = block.labels();
-                if labels.len() >= 2 && labels[0].as_str() == "confluent_connector" {
-                    connector_count += 1;
-                    let resource_name = labels[1].as_str();
-                    self.validate_resource_block(block.body(), resource_name)?;
-                }
-            } else if block.identifier() == "module" {
-                // Check if this module has connector configuration by looking for config_nonsensitive
-                let has_connector_config = block.body().attributes().any(|attr| {
-                    attr.key() == "config_nonsensitive" || attr.key() == "config_sensitive"
-                });
-                if has_connector_config {
-                    module_count += 1;
-                    let labels = block.labels();
-                    let module_name = if !labels.is_empty() {
-                        labels[0].as_str()
-                    } else {
-                        "unknown"
-                    };
-                    self.validate_module_block(block.body(), module_name)?;
-                }
-            }
-        }
-
-        let total_count = connector_count + module_count;
-        if total_count == 0 {
-            return Err(ConnectUtilError::Config(
-                "❌ No connector configurations found in file (no 'confluent_connector' resources or connector modules)".to_string(),
-            ));
-        }
-
-        if connector_count > 0 && module_count > 0 {
-            println!(
-                "  ✅ Validated {} connector resource(s) and {} module(s)",
-                connector_count, module_count
-            );
-        } else if connector_count > 0 {
-            println!("  ✅ Validated {} connector resource(s)", connector_count);
-        } else {
-            println!("  ✅ Validated {} connector module(s)", module_count);
-        }
-        println!("✅ Terraform structure validation passed!");
-        Ok(())
     }
 
     /// Validates a single resource block structure
@@ -1094,31 +1201,20 @@ fn parse_topics(answer: &str) -> Result<Vec<String>, String> {
     Ok(topics)
 }
 
-fn print_report(
-    config: &ConnectorConfig,
-    definition: Option<&ConnectorDefinition>,
-    report: &Report,
-) {
-    if report.is_valid() {
-        println!("✅ Configuration is valid!");
-        println!("📋 Configuration Summary:");
-        println!(
-            "  Connector: {}",
-            printable(definition.map_or(&config.connector_class, |d| &d.display_name))
-        );
-        println!("  Non-sensitive configs: {} fields", config.config.len());
-        println!(
-            "  Sensitive configs: {} fields",
-            config.sensitive_config.len()
-        );
-    } else {
-        println!("❌ Configuration validation failed:");
-        for error in &report.errors {
-            println!("  {}", printable(error));
-        }
-    }
-    for warning in &report.warnings {
-        println!("  ⚠️  {}", printable(warning));
+/// The result for a file that could not be read
+fn unreadable(path: &str, error: &ConnectUtilError) -> FileResult {
+    let detail = match error {
+        ConnectUtilError::Config(message) => message.clone(),
+        error => error.to_string(),
+    };
+    FileResult {
+        path: path.to_string(),
+        error: Some(Finding {
+            message: format!("{path}: {detail}"),
+            option: None,
+            line: line_in_message(&detail),
+        }),
+        connectors: vec![],
     }
 }
 
@@ -1160,6 +1256,23 @@ mod tests {
         ) -> Result<Vec<ConnectorConfig>, ConnectUtilError> {
             let parsed = self.parse_terraform(content)?;
             Ok(parsed.connectors.into_iter().map(|c| c.config).collect())
+        }
+
+        fn parse_terraform(&self, content: &str) -> Result<ParsedTerraform, ConnectUtilError> {
+            Ok(self.read_terraform(&parse_hcl(content)?))
+        }
+
+        /// The first problem with the blocks around the settings
+        fn validate_terraform_structure(&self, content: &str) -> Result<(), ConnectUtilError> {
+            let parsed = self.parse_terraform(content)?;
+            let places = parsed.connectors.iter().map(|c| &c.place);
+            match places
+                .chain(parsed.skipped.iter().map(|(_, _, place)| place))
+                .find_map(|place| place.problem.clone())
+            {
+                Some(problem) => Err(ConnectUtilError::Config(problem)),
+                None => Ok(()),
+            }
         }
     }
 
@@ -1827,18 +1940,17 @@ resource "confluent_connector" "test" {
 
     #[tokio::test]
     async fn test_validate_terraform_structure_no_resources() {
-        let app = ConnectUtilApp::new().await.unwrap();
         let terraform = r#"
 variable "test" {
   default = "value"
 }
 "#;
-        let result = app.validate_terraform_structure(terraform);
+        let result = validate(ConnectUtilApp::new().await.unwrap(), terraform).await;
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("No connector configurations found"));
+            .contains("no connector configurations found"));
     }
 
     #[tokio::test]
@@ -2118,7 +2230,7 @@ resource "confluent_connector" "test" {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("Configuration file not found"));
+            .contains("nonexistent.tf: file not found"));
     }
 
     #[tokio::test]
@@ -2650,10 +2762,13 @@ resource "confluent_connector" "c" {
     #[tokio::test]
     async fn test_connector_class_must_be_a_literal() {
         let content = datagen("").replace("\"DatagenSource\"", "var.connector_class");
-        let error = validate(ConnectUtilApp::new().await.unwrap(), &content)
+        assert!(validate(ConnectUtilApp::new().await.unwrap(), &content)
+            .await
+            .is_ok());
+        let error = validate(strict(Platform::Cloud).await, &content)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("No connector configurations"));
+        assert!(error.to_string().contains("could not be checked"));
     }
 
     fn connector(name: &str, config: &str) -> String {
@@ -2694,6 +2809,160 @@ resource "confluent_connector" "{name}" {{
             connector: Some("PostgresSink".to_string()),
             ..ConnectorOptions::default()
         }
+    }
+
+    fn write(dir: &tempfile::TempDir, name: &str, content: &str) -> String {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[tokio::test]
+    async fn test_directories_are_searched_and_other_files_ignored() {
+        let app = strict(Platform::Cloud).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        write(&dir, "variables.tf", "variable \"a\" {}\n");
+        write(&dir, "broken-but-unrelated.tf", "variable {{{\n");
+        write(
+            &dir,
+            "output.tf",
+            "output \"a\" {\n  value = confluent_connector.a.id\n}\n",
+        );
+
+        let error = app.check_paths(std::slice::from_ref(&root)).outcome(false);
+        assert!(error.unwrap_err().to_string().contains("no connector"));
+
+        write(&dir, "a.tf", &connector("good", DATAGEN));
+        write(
+            &dir,
+            "sub/b.tf",
+            &connector("bad", r#"{ "connector.class" = "Nope" }"#),
+        );
+        let results = app.check_paths(std::slice::from_ref(&root));
+        assert_eq!(results.files.len(), 2);
+        assert!(results.outcome(false).is_ok());
+        assert!(results.outcome(true).is_err());
+
+        // pre-commit passes every changed file.
+        let unrelated = dir
+            .path()
+            .join("variables.tf")
+            .to_string_lossy()
+            .to_string();
+        assert!(app
+            .check_paths(std::slice::from_ref(&unrelated))
+            .outcome(false)
+            .is_err());
+        let lenient = strict(Platform::Cloud).await.with_skip_unrelated(true);
+        let results = lenient.check_paths(std::slice::from_ref(&unrelated));
+        assert!(results.files.is_empty() && results.outcome(true).is_ok());
+        let missing = lenient.check_paths(&["missing.tf".to_string()]);
+        assert!(missing.outcome(false).is_err());
+
+        // One unreadable file does not hide the others.
+        let missing = dir.path().join("missing.tf").to_string_lossy().to_string();
+        let results = app.check_paths(&[missing, root]);
+        assert_eq!(results.files.len(), 3);
+        assert!(results.outcome(false).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_oss_directories_ignore_other_json() {
+        let app = strict(Platform::Oss).await;
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir, "package.json", r#"{"name": "x"}"#);
+        write(&dir, "tsconfig.json", "// not JSON\n{}");
+        write(
+            &dir,
+            "c.json",
+            "[{\"name\": \"a\",\n\"connector.class\": \"com.example.A\",\n\"tasks.max\": \"x\"},\n{\"name\": \"b\",\n\"connector.class\": \"com.example.B\",\n\"tasks.max\": \"y\"}]",
+        );
+        let results = app.check_paths(&[dir.path().to_string_lossy().to_string()]);
+        assert_eq!(results.files.len(), 1);
+        let connectors = &results.files[0].connectors;
+        assert_eq!(connectors[0].line, Some(2));
+        assert_eq!(connectors[1].line, Some(5));
+    }
+
+    #[tokio::test]
+    async fn test_problems_have_line_numbers() {
+        let app = strict(Platform::Cloud).await;
+        let dir = tempfile::tempdir().unwrap();
+        let content = format!(
+            "# comment\n{}{}",
+            connector("first", DATAGEN).trim_start(),
+            connector("second", &DATAGEN.replace("\"1\"", "\"x\"")).trim_start()
+        );
+        let path = write(&dir, "a.tf", &content);
+        let results = app.check_paths(&[path]);
+        let connectors = &results.files[0].connectors;
+        assert_eq!(connectors[0].line, Some(2));
+        let error = &connectors[1].errors[0];
+        assert_eq!(error.option.as_deref(), Some("tasks.max"));
+        let line = content.lines().nth(error.line.unwrap() - 1).unwrap();
+        assert!(line.contains("\"tasks.max\"          = \"x\""), "{line}");
+        assert!(error.line > connectors[1].line);
+
+        let path = write(&dir, "b.tf", "a = 1\nb = {\n  c d\n}\n");
+        let results = app.check_paths(&[path]);
+        assert_eq!(results.files[0].error.as_ref().unwrap().line, Some(3));
+    }
+
+    #[tokio::test]
+    async fn test_terraform_json_is_checked_like_hcl() {
+        let app = strict(Platform::Cloud).await;
+        let dir = tempfile::tempdir().unwrap();
+        let json = |environment: &str, settings: &str| {
+            format!(
+                r#"{{
+  "locals": {{ "base": {{ "tasks.max": 1, "kafka.topic": "${{var.topic}}" }} }},
+  "resource": {{
+    "confluent_connector": {{
+      "a": [{{
+        "environment": {environment},
+        "config_sensitive": {{ "kafka.api.secret": "${{var.secret}}" }},
+        "config_nonsensitive": {settings}
+      }}]
+    }}
+  }}
+}}"#
+            )
+        };
+        let settings = r#"{
+          "connector.class": "DatagenSource",
+          "name": "a",
+          "output.data.format": "AVRO",
+          "quickstart": "ORDERS",
+          "kafka.topic": "${var.topic}",
+          "tasks.max": "x"
+        }"#;
+        let environment = r#"[{ "id": "${var.environment_id}" }]"#;
+        let check = |content: String| {
+            let path = write(&dir, "a.tf.json", &content);
+            app.check_paths(&[path])
+        };
+
+        let results = check(json(environment, settings));
+        let errors = &results.files[0].connectors[0].errors;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].line, Some(14));
+        let results = check(json(environment, &settings.replace("\"x\"", "2")));
+        assert!(results.outcome(true).is_ok(), "{results:?}");
+        assert!(results.files[0].connectors[0].warnings.is_empty());
+
+        let errors = check(json("{}", &settings.replace("\"x\"", "2")));
+        let errors = &errors.files[0].connectors[0].errors;
+        assert!(errors[0].message.contains("environment"), "{errors:?}");
+
+        let merged = r#""${merge(local.base, { \"connector.class\" = \"DatagenSource\" })}""#;
+        let results = check(json(environment, merged));
+        let connector = &results.files[0].connectors[0];
+        assert_eq!(connector.class.as_deref(), Some("DatagenSource"));
+        assert!(!connector.errors.iter().any(|e| e.message.contains("topic")));
+
+        assert!(check("{".to_string()).outcome(false).is_err());
     }
 
     #[tokio::test]

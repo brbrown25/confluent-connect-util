@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use connect_util::{
     app::ConnectUtilApp,
     error::ConnectUtilError,
+    report::Format,
     types::{ConnectorOptions, DataFormat, Platform},
     validation::printable,
 };
@@ -68,9 +69,21 @@ enum Commands {
 
     /// Validate a connector configuration
     Validate {
-        /// Connector configuration file
+        /// Files or directories to check, or `-` for standard input
+        #[arg(value_name = "PATH", required_unless_present = "config_file")]
+        paths: Vec<String>,
+
+        /// Connector configuration file. The same as giving it as PATH
         #[arg(short, long)]
-        config_file: String,
+        config_file: Vec<String>,
+
+        /// How to print the results
+        #[arg(short, long, value_enum, default_value_t)]
+        format: Format,
+
+        /// Leave out files without connectors instead of treating them as an error
+        #[arg(long)]
+        skip_unrelated: bool,
     },
 
     /// List available connector plugins
@@ -161,9 +174,17 @@ async fn run(cli: Cli) -> Result<(), ConnectUtilError> {
             .await?;
         }
 
-        Commands::Validate { config_file } => {
+        Commands::Validate {
+            mut paths,
+            config_file,
+            format,
+            skip_unrelated,
+        } => {
             info!("Validating connector configuration");
-            app.validate_connector(&config_file).await?;
+            paths.extend(config_file);
+            app.with_skip_unrelated(skip_unrelated)
+                .validate_paths(&paths, format)
+                .await?;
         }
 
         Commands::ListPlugins { r#type } => {
@@ -278,8 +299,8 @@ mod tests {
         .unwrap();
 
         match cli.command {
-            Commands::Validate { config_file } => {
-                assert_eq!(config_file, "test-config.tf");
+            Commands::Validate { config_file, .. } => {
+                assert_eq!(config_file, ["test-config.tf"]);
             }
             _ => panic!("Expected Validate command"),
         }
@@ -396,8 +417,8 @@ mod tests {
             Cli::try_parse_from(["connect-util", "validate", "-c", "test-config.tf"]).unwrap();
 
         match cli.command {
-            Commands::Validate { config_file } => {
-                assert_eq!(config_file, "test-config.tf");
+            Commands::Validate { config_file, .. } => {
+                assert_eq!(config_file, ["test-config.tf"]);
             }
             _ => panic!("Expected Validate command"),
         }
