@@ -71,6 +71,19 @@ pub enum DataFormat {
     JsonSr,
     Protobuf,
     Parquet,
+    Bytes,
+    Csv,
+    String,
+}
+
+impl ConnectorDefinition {
+    /// The documentation of one option, if the connector has it.
+    pub fn option(&self, name: &str) -> Option<&ConfigField> {
+        self.required_configs
+            .iter()
+            .chain(&self.optional_configs)
+            .find(|field| field.name == name)
+    }
 }
 
 impl DataFormat {
@@ -81,6 +94,31 @@ impl DataFormat {
             DataFormat::JsonSr => "JSON_SR",
             DataFormat::Protobuf => "PROTOBUF",
             DataFormat::Parquet => "PARQUET",
+            DataFormat::Bytes => "BYTES",
+            DataFormat::Csv => "CSV",
+            DataFormat::String => "STRING",
+        }
+    }
+
+    /// The formats to offer for `input.data.format` or `output.data.format`: the documented values
+    /// if the catalog has them, and otherwise the usual ones.
+    pub fn choices(field: &ConfigField) -> Vec<DataFormat> {
+        const ALL: [DataFormat; 8] = [
+            DataFormat::Avro,
+            DataFormat::Json,
+            DataFormat::JsonSr,
+            DataFormat::Protobuf,
+            DataFormat::Parquet,
+            DataFormat::Bytes,
+            DataFormat::Csv,
+            DataFormat::String,
+        ];
+        match &field.valid_values {
+            Some(values) => ALL
+                .into_iter()
+                .filter(|format| values.iter().any(|v| v == format.to_terraform_value()))
+                .collect(),
+            None => ALL.into_iter().take(5).collect(),
         }
     }
 }
@@ -217,6 +255,40 @@ mod tests {
         assert_eq!(json_sr.to_terraform_value(), "JSON_SR");
         assert_eq!(protobuf.to_terraform_value(), "PROTOBUF");
         assert_eq!(parquet.to_terraform_value(), "PARQUET");
+    }
+
+    #[test]
+    fn test_data_format_choices_follow_the_catalog() {
+        let mut field = ConfigField {
+            name: "input.data.format".to_string(),
+            display_name: String::new(),
+            description: String::new(),
+            field_type: "string".to_string(),
+            required: true,
+            default_value: None,
+            valid_values: Some(vec!["STRING".to_string(), "AVRO".to_string()]),
+        };
+        assert_eq!(
+            DataFormat::choices(&field),
+            [DataFormat::Avro, DataFormat::String]
+        );
+        field.valid_values = None;
+        assert_eq!(DataFormat::choices(&field).len(), 5);
+    }
+
+    #[test]
+    fn test_every_documented_data_format_can_be_chosen() {
+        for connector in ConnectorDefinition::get_all_connectors() {
+            for name in ["input.data.format", "output.data.format"] {
+                let Some(field) = connector.option(name) else {
+                    continue;
+                };
+                if let Some(values) = &field.valid_values {
+                    let choices = DataFormat::choices(field);
+                    assert_eq!(choices.len(), values.len(), "{} {name}", connector.name);
+                }
+            }
+        }
     }
 
     #[test]
