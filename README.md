@@ -153,6 +153,11 @@ Terraform, the rest is checked and a warning says so. A connector that cannot be
 because `connector.class` is a variable, is listed as not checked, and `--strict` then fails.
 
 Options that the connector does not document give a warning, with a suggestion if it looks like a typo.
+So do secrets written into the file instead of referenced with a variable or a config provider.
+Numbers and booleans have to fit the documented type.
+
+Confluent Cloud custom connectors (`confluent.connector.type = "CUSTOM"`) are accepted. The tool does not
+know their own options, so only their secrets and transforms are checked.
 
 SMT checks cover missing or misspelled types, missing `$Key`/`$Value` suffixes, required properties,
 invalid values, duplicate aliases and undefined predicates. On Confluent Cloud they also cover the limit of

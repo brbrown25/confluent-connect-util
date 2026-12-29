@@ -1,5 +1,5 @@
 use crate::types::{ConfigField, ConnectorDefinition, ConnectorType, Platform};
-use crate::validation::is_unresolved;
+use crate::validation::{is_placeholder, is_unresolved};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -159,14 +159,20 @@ impl ConnectorDefinition {
     pub fn value_errors(&self, config: &HashMap<String, String>) -> Vec<String> {
         let mut errors = Vec::new();
         for field in self.required_configs.iter().chain(&self.optional_configs) {
-            let (Some(value), Some(valid_values)) = (config.get(&field.name), &field.valid_values)
-            else {
+            let Some(value) = config.get(&field.name).filter(|v| !is_unresolved(v)) else {
                 continue;
             };
-            if !is_unresolved(value) && !accepts(field, valid_values, value) {
+            if let Some(valid_values) = &field.valid_values {
+                if !accepts(field, valid_values, value) {
+                    errors.push(format!(
+                        "Invalid value '{}' for field '{}'. Valid values: {:?}",
+                        value, field.name, valid_values
+                    ));
+                }
+            } else if let Some(expected) = type_error(field, value) {
                 errors.push(format!(
-                    "Invalid value '{}' for field '{}'. Valid values: {:?}",
-                    value, field.name, valid_values
+                    "Invalid value '{}' for field '{}'. It must be {expected}",
+                    value, field.name
                 ));
             }
         }
@@ -278,6 +284,40 @@ fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// Like `wrong_type`, but does not trust a documented type that the documented default contradicts.
+/// Defaults can carry a note, as in `300000 (5 minutes)`, so only their first word counts.
+fn type_error(field: &ConfigField, value: &str) -> Option<&'static str> {
+    let default = field.default_value.as_deref().unwrap_or_default();
+    let first_word = default.split_whitespace().next().unwrap_or_default();
+    if wrong_type(&field.field_type, first_word).is_some() {
+        return None;
+    }
+    wrong_type(&field.field_type, value)
+}
+
+/// What the value should have been, if it does not fit the documented type. Values that were not
+/// filled in yet are not a type error.
+fn wrong_type(field_type: &str, value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    if value.is_empty() || is_placeholder(value) {
+        return None;
+    }
+    let (fits, expected) = match field_type {
+        "short" => (value.parse::<i16>().is_ok(), "a whole number"),
+        "int" => (value.parse::<i32>().is_ok(), "a whole number"),
+        "long" => (value.parse::<i64>().is_ok(), "a whole number"),
+        "double" => (value.parse::<f64>().is_ok(), "a number"),
+        "boolean" => (
+            ["true", "false"]
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(value)),
+            "true or false",
+        ),
+        _ => return None,
+    };
+    (!fits).then_some(expected)
 }
 
 /// The docs do not say which options are case-sensitive, so case is ignored rather than risk
@@ -411,6 +451,53 @@ mod tests {
         ] {
             assert_eq!(edit_distance(a, b), expected, "{a} {b}");
         }
+    }
+
+    #[test]
+    fn values_must_fit_the_documented_type() {
+        for (field_type, value, ok) in [
+            ("int", "5", true),
+            ("int", " -1 ", true),
+            ("int", "abc", false),
+            ("int", "1.5", false),
+            ("int", "3000000000", false),
+            ("long", "3000000000", true),
+            ("double", "0.5", true),
+            ("double", "x", false),
+            ("boolean", "TRUE", true),
+            ("boolean", "yes", false),
+            ("string", "abc", true),
+            ("int", "", true),
+            ("int", "<REPLACE_WITH_PORT>", true),
+        ] {
+            assert_eq!(
+                wrong_type(field_type, value).is_none(),
+                ok,
+                "{field_type} {value}"
+            );
+        }
+
+        let datagen = ConnectorDefinition::get_connector_by_name("DatagenSource").unwrap();
+        let errors = |value: &str| datagen.value_errors(&config(&[("tasks.max", value)]));
+        assert!(errors("abc")[0].contains("'tasks.max'. It must be a whole number"));
+        assert!(errors("${var.tasks}").is_empty());
+    }
+
+    #[test]
+    fn a_type_that_the_documented_default_contradicts_is_not_checked() {
+        let class = "io.debezium.connector.mysql.MySqlConnector";
+        let mysql = ConnectorDefinition::get_platform_connector(Platform::Oss, class).unwrap();
+        // Documented as an int that defaults to `disabled`
+        let name = "snapshot.tables.order.by.row.count";
+        assert!(mysql
+            .value_errors(&config(&[(name, "descending")]))
+            .is_empty());
+
+        let sink = ConnectorDefinition::get_connector_by_name("PostgresSink").unwrap();
+        // The default is `300000 (5 minutes)`
+        let name = "max.poll.interval.ms";
+        assert!(sink.value_errors(&config(&[(name, "1000")])).is_empty());
+        assert_eq!(sink.value_errors(&config(&[(name, "soon")])).len(), 1);
     }
 
     #[test]

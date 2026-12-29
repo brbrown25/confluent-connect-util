@@ -23,6 +23,11 @@ impl Report {
     }
 }
 
+/// Whether a value was written by `generate` for the user to replace.
+pub fn is_placeholder(value: &str) -> bool {
+    value.contains("<REPLACE_WITH_")
+}
+
 /// Whether a value is only known at apply/run time: a Terraform reference, or a Kafka Connect
 /// config provider such as `${file:/secrets:password}`. Such values count as present but their
 /// content cannot be checked.

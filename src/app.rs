@@ -336,12 +336,6 @@ impl ConnectUtilApp {
 
             let definition =
                 ConnectorDefinition::get_platform_connector(self.platform, &config.connector_class);
-            if definition.is_none() && self.platform == Platform::Cloud {
-                return Err(ConnectUtilError::Config(unknown_connector_message(
-                    &config.connector_class,
-                )));
-            }
-
             let report = self.check_config(config, definition.as_ref(), *partial);
             print_report(config, definition.as_ref(), &report);
             if !report.is_valid() {
@@ -371,6 +365,12 @@ impl ConnectUtilApp {
                 report
                     .warnings
                     .extend(definition.unknown_option_warnings(&all_config));
+            }
+            None if self.platform == Platform::Cloud && is_custom(&config.config) => report.warning(
+                "This is a custom connector, so its own options were not checked",
+            ),
+            None if self.platform == Platform::Cloud => {
+                report.error(unknown_connector_message(&config.connector_class))
             }
             // Self-managed workers can run any plugin, so this is not an error by itself.
             None if ConnectorDefinition::get_connector_by_name(&config.connector_class)
@@ -407,6 +407,10 @@ impl ConnectUtilApp {
             }
         }
 
+        report
+            .warnings
+            .extend(self.hard_coded_secret_warnings(config, definition));
+
         if partial {
             report.warning(
                 "Part of config_nonsensitive is only known to Terraform, so missing options and transforms were not checked",
@@ -424,6 +428,44 @@ impl ConnectUtilApp {
             &mut report,
         );
         report
+    }
+
+    /// Secrets written into the file instead of being referenced. The value is never shown.
+    fn hard_coded_secret_warnings(
+        &self,
+        config: &ConnectorConfig,
+        definition: Option<&ConnectorDefinition>,
+    ) -> Vec<String> {
+        let is_literal = |value: &String| {
+            !value.trim().is_empty()
+                && !is_unresolved(value)
+                && !crate::validation::is_placeholder(value)
+        };
+        // Terraform marks secrets by where they are; JSON has only the documented type to go by.
+        // A secret in config_nonsensitive is already an error.
+        let mut names: Vec<&str> = match self.platform {
+            Platform::Cloud => config
+                .sensitive_config
+                .iter()
+                .filter(|(_, value)| is_literal(value))
+                .map(|(name, _)| name.as_str())
+                .collect(),
+            Platform::Oss => definition
+                .into_iter()
+                .flat_map(|definition| &definition.sensitive_configs)
+                .filter(|name| config.config.get(*name).is_some_and(is_literal))
+                .map(String::as_str)
+                .collect(),
+        };
+        names.sort_unstable();
+        let suggestion = match self.platform {
+            Platform::Cloud => "a sensitive variable, such as var.secret",
+            Platform::Oss => "a config provider, such as ${file:/path/to/secrets.properties:key}",
+        };
+        names
+            .into_iter()
+            .map(|name| format!("'{name}' is hard-coded in this file; use {suggestion}"))
+            .collect()
     }
 
     /// Parses Terraform content and extracts all connector configurations
@@ -462,6 +504,16 @@ impl ConnectUtilApp {
                 .map(|attr| self.extract_map(attr.expr(), &locals, 0).values)
                 .unwrap_or_default();
             match config.values.get("connector.class") {
+                // Custom connectors often take the class from their plugin, or leave it out.
+                class if is_custom(&config.values) => parsed.connectors.push(ParsedConnector {
+                    config: ConnectorConfig {
+                        name,
+                        connector_class: class.cloned().unwrap_or_else(|| "CUSTOM".to_string()),
+                        config: config.values,
+                        sensitive_config,
+                    },
+                    partial: config.partial,
+                }),
                 Some(class) if !is_unresolved(class) => parsed.connectors.push(ParsedConnector {
                     config: ConnectorConfig {
                         name,
@@ -872,6 +924,14 @@ impl ConnectUtilApp {
 
         Ok(())
     }
+}
+
+/// Whether this is a custom connector that the user uploaded to Confluent Cloud.
+fn is_custom(config: &HashMap<String, String>) -> bool {
+    config
+        .get("confluent.connector.type")
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("CUSTOM"))
+        || config.contains_key("confluent.custom.plugin.id")
 }
 
 /// Asks for topics. An empty answer leaves a placeholder.
@@ -1989,7 +2049,7 @@ resource "confluent_connector" "test" {
 
     #[tokio::test]
     async fn test_validate_connector_unknown_connector() {
-        let mut app = ConnectUtilApp::new().await.unwrap();
+        let mut app = strict(Platform::Cloud).await;
 
         // Create a temporary file with unknown connector
         let temp_dir = std::env::temp_dir();
@@ -1998,6 +2058,9 @@ resource "confluent_connector" "test" {
             &temp_file,
             r#"
         module "test_connector" {
+          status         = "RUNNING"
+          environment_id = "env-1"
+          kafka_cluster  = "lkc-1"
           config_sensitive = {
             "connection.password" = "secret_password"
           }
@@ -2015,7 +2078,7 @@ resource "confluent_connector" "test" {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("Unknown connector"));
+            .contains("1 connector configuration(s) are invalid"));
 
         // Clean up
         std::fs::remove_file(&temp_file).unwrap();
@@ -2467,6 +2530,79 @@ resource "confluent_connector" "{name}" {{
         for bad in ["a b", "..", "a,\"x\"", "${x}", &"a".repeat(250)] {
             assert!(parse_topics(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_an_unknown_class_does_not_hide_later_connectors() {
+        let content = connector("a", r#"{ "connector.class" = "Nope" }"#)
+            + &connector("b", r#"{ "connector.class" = "AlsoNope" }"#);
+        assert!(validate(ConnectUtilApp::new().await.unwrap(), &content)
+            .await
+            .is_ok());
+        let error = validate(strict(Platform::Cloud).await, &content)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("2 connector configuration(s) are invalid"));
+    }
+
+    #[tokio::test]
+    async fn test_custom_connectors_are_accepted() {
+        for config in [
+            r#"{
+    "confluent.connector.type"   = "CUSTOM"
+    "confluent.custom.plugin.id" = "custom-plugin-123456"
+    "name"                       = "a"
+  }"#,
+            r#"{
+    "confluent.custom.plugin.id" = confluent_custom_connector_plugin.a.id
+    "connector.class"            = confluent_custom_connector_plugin.a.connector_class
+  }"#,
+        ] {
+            let result =
+                validate(strict(Platform::Cloud).await, &connector("custom", config)).await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hard_coded_secrets_give_a_warning_without_the_value() {
+        let config = |settings: &[(&str, &str)], sensitive: &[(&str, &str)]| {
+            let map = |pairs: &[(&str, &str)]| {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            };
+            ConnectorConfig {
+                name: "a".to_string(),
+                connector_class: "io.confluent.connect.jdbc.JdbcSinkConnector".to_string(),
+                config: map(settings),
+                sensitive_config: map(sensitive),
+            }
+        };
+        let oss = strict(Platform::Oss).await;
+        let definition = ConnectorDefinition::get_platform_connector(
+            Platform::Oss,
+            "io.confluent.connect.jdbc.JdbcSinkConnector",
+        );
+        let warnings = |value: &str| {
+            let config = config(&[("connection.password", value)], &[]);
+            oss.hard_coded_secret_warnings(&config, definition.as_ref())
+        };
+        assert_eq!(warnings("HUNTER2").len(), 1);
+        assert!(!warnings("HUNTER2")[0].contains("HUNTER2"));
+        for fine in ["", "${file:/secrets:password}", "<REPLACE_WITH_PASSWORD>"] {
+            assert!(warnings(fine).is_empty(), "{fine}");
+        }
+
+        let cloud = strict(Platform::Cloud).await;
+        let config = config(&[], &[("b", "HUNTER2"), ("a", "x"), ("c", "${var.secret}")]);
+        let warnings = cloud.hard_coded_secret_warnings(&config, None);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("'a' is hard-coded"));
+        assert!(warnings[1].starts_with("'b' is hard-coded"));
     }
 
     #[tokio::test]
