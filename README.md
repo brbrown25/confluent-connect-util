@@ -5,17 +5,17 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/brbrown25/confluent-connect-util?include_prereleases)](https://github.com/brbrown25/confluent-connect-util/releases)
 
-A powerful CLI tool for validating and generating Confluent Kafka Connect connector configurations via Terraform. This utility simplifies the process of creating, validating, and managing Kafka Connect connectors in Confluent Cloud environments.
+A command-line tool that validates and generates Kafka Connect connector configurations: Terraform for Confluent Cloud, and JSON for self-managed Connect workers. It works offline, from a built-in catalog of connector options.
 
 ## Features
 
-- 🎯 **Interactive Connector Generation**: Guided prompts for creating Terraform configurations for Kafka Connect connectors
+- 🎯 **Interactive Connector Generation**: Guided prompts that write a starting configuration, with placeholders for you to fill in
 - ✅ **Configuration Validation**: Validate existing connector configurations against connector definitions
-- 🔍 **Plugin Discovery**: List and explore available connector plugins from Confluent Cloud
+- 🔍 **Plugin List**: List the connectors in the built-in catalog, by type and platform
 - 📦 **230 Connector Classes**: About 120 for Confluent Cloud and 110 for self-managed Kafka Connect, kept in sync with the Confluent docs
 - 🔀 **SMT Validation**: Checks Single Message Transforms and predicates
-- 🎨 **Fuzzy Search**: Interactive topic selection with fuzzy search capabilities
-- 🔒 **Security**: Proper handling of sensitive configuration fields
+- 🎨 **Fuzzy Search**: Find a connector by typing part of its name
+- 🔒 **Secret Checks**: Reports password options outside `config_sensitive`
 - 📝 **Terraform Generation**: Generates Terraform configurations using HCL library for robust parsing and generation
 - 🛠️ **Makefile Support**: Common development tasks via Makefile commands
 
@@ -23,37 +23,27 @@ A powerful CLI tool for validating and generating Confluent Kafka Connect connec
 
 ### From Releases
 
-Download the appropriate binary for your platform from the [Releases](https://github.com/yourusername/confluent-connect-util/releases) page:
+Only pre-releases are available so far, and the latest one is older than this README. It does not have
+`--platform`, `--strict` or the SMT checks. To use those, [build from source](#from-source).
 
-#### Linux
+Set the version and your platform, then download from the
+[Releases](https://github.com/brbrown25/confluent-connect-util/releases) page:
+
 ```bash
-# x86_64
-wget https://github.com/yourusername/confluent-connect-util/releases/download/v0.1.0/connect-util-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf connect-util-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-sudo mv connect-util /usr/local/bin/
+VERSION=v0.1.0-alpha.2
+# Linux: x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl or aarch64-unknown-linux-gnu
+# macOS: x86_64-apple-darwin (Intel) or aarch64-apple-darwin (Apple Silicon)
+TARGET=x86_64-unknown-linux-gnu
 
-# ARM64
-wget https://github.com/yourusername/confluent-connect-util/releases/download/v0.1.0/connect-util-v0.1.0-aarch64-unknown-linux-gnu.tar.gz
-tar -xzf connect-util-v0.1.0-aarch64-unknown-linux-gnu.tar.gz
-sudo mv connect-util /usr/local/bin/
-```
-
-#### macOS
-```bash
-# Intel
-curl -L https://github.com/yourusername/confluent-connect-util/releases/download/v0.1.0/connect-util-v0.1.0-x86_64-apple-darwin.tar.gz | tar -xz
-sudo mv connect-util /usr/local/bin/
-
-# Apple Silicon
-curl -L https://github.com/yourusername/confluent-connect-util/releases/download/v0.1.0/connect-util-v0.1.0-aarch64-apple-darwin.tar.gz | tar -xz
+curl -fLO "https://github.com/brbrown25/confluent-connect-util/releases/download/${VERSION}/connect-util-${VERSION}-${TARGET}.tar.gz"
+tar -xzf "connect-util-${VERSION}-${TARGET}.tar.gz"
 sudo mv connect-util /usr/local/bin/
 ```
 
-#### Windows
-```powershell
-# Download and extract the zip file
-# Add connect-util.exe to your PATH
-```
+SHA-256 checksums are in `checksums.txt` on the same page.
+
+On Windows, download the `.zip` for `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`, extract it, and
+add the folder with `connect-util.exe` to your `PATH`.
 
 ### From Source
 
@@ -66,7 +56,7 @@ sudo mv connect-util /usr/local/bin/
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/confluent-connect-util.git
+git clone https://github.com/brbrown25/confluent-connect-util.git
 cd confluent-connect-util
 
 # Build the release binary
@@ -112,16 +102,16 @@ connect-util generate
 ```
 
 The tool will guide you through:
-1. Selecting the connector type (source or sink)
-2. Choosing the specific connector plugin
-3. Configuring connector-specific settings
-4. Selecting topics (with fuzzy search)
-5. Choosing input/output data format (AVRO, JSON_SR, PROTOBUF, JSON, PARQUET)
-6. Specifying output file location
+1. Entering the connector name
+2. Selecting the connector type (source or sink)
+3. Choosing the connector (type to search)
+
+The result is printed, or written to the file given with `--output`. Replace each `<REPLACE_WITH_...>`
+placeholder, and add the topics, credentials and other options your connector needs.
 
 #### Generate with Command-Line Arguments
 
-You can also provide arguments directly to skip some prompts:
+You can give the name and output file up front. The connector itself is always chosen interactively:
 
 ```bash
 connect-util generate \
@@ -172,33 +162,12 @@ connect-util validate --platform oss --config-file my-sink.json
 Connectors that are not in the catalog give a warning, and their framework settings and SMTs are still
 checked. Many of the self-managed connectors in the catalog need a Confluent license.
 
-### Advanced Usage Examples
-
-#### PostgreSQL CDC Source Connector
-
-```bash
-connect-util generate \
-  --name postgres-cdc-source \
-  --output postgres-cdc.tf
-```
-
-#### S3 Sink Connector
-
-```bash
-connect-util generate \
-  --name s3-sink-connector \
-  --output s3-sink.tf
-```
-
-#### MySQL Source Connector
-
-```bash
-connect-util generate \
-  --name mysql-source \
-  --output mysql-source.tf
-```
-
 ## Command Reference
+
+These options work with every command:
+
+- `-p, --platform <PLATFORM>`: `cloud` (default) or `oss`
+- `--strict`: With `validate`, exit with an error if any configuration is invalid
 
 ### `generate`
 
@@ -206,7 +175,7 @@ Generate Terraform configuration for a connector.
 
 **Options:**
 - `-n, --name <NAME>`: Connector name (optional - will prompt if not provided)
-- `-o, --output <OUTPUT>`: Output file path (optional - will prompt if not provided)
+- `-o, --output <OUTPUT>`: Output file path (optional - prints to the terminal if not provided)
 
 **Example:**
 ```bash
@@ -254,29 +223,33 @@ resource "confluent_connector" "my_connector" {
   }
 
   config_sensitive = {
-    password = "<REPLACE_WITH_ACTUAL_VALUE>"
+    "aws.access.key.id" = "<REPLACE_WITH_ACTUAL_VALUE>"
+    "aws.secret.access.key" = "<REPLACE_WITH_ACTUAL_VALUE>"
   }
-
   config_nonsensitive = {
-    "connector.class" = "io.debezium.connector.postgresql.PostgresConnector"
-    name              = "my-connector"
-    topics            = join(",", ["topic1", "topic2"])
-    "database.hostname" = "<REPLACE_WITH_DATABASE_HOST>"
-    "database.port"     = "5432"
-    "output.data.format" = local.schema_formats.avro
+    "connector.class" = "S3_SINK"
+    name = "my-connector"
+    "kafka.auth.mode" = "SERVICE_ACCOUNT"
+    topics = "<REPLACE_WITH_TOPIC_NAME>"
+    "s3.bucket.name" = "<REPLACE_WITH_BUCKET_NAME>"
+    "input.data.format" = "AVRO"
+    "output.data.format" = "AVRO"
+    "tasks.max" = "1"
     # ... other connector-specific configuration
   }
 
   lifecycle {
     ignore_changes = [
-      config_nonsensitive["kafka.deployment.type"],
-      config_nonsensitive["kafka.max.partition.validation.disable"],
-      config_nonsensitive["kafka.max.partition.validation.enable"],
-      config_nonsensitive["kafka.max.partition.validation"],
+      "config_nonsensitive[\"kafka.deployment.type\"]",
+      # ... other attributes that Confluent Cloud manages
     ]
   }
 }
 ```
+
+Declare the `status`, `environment_id` and `kafka_cluster` variables yourself. The service account ID
+(`kafka.service.account.id`) is not generated yet
+([#52](https://github.com/brbrown25/confluent-connect-util/issues/52)), so add that too.
 
 ## Supported Connectors
 
@@ -320,7 +293,7 @@ Run `connect-util list-plugins` to see the complete list, or `connect-util list-
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/confluent-connect-util.git
+git clone https://github.com/brbrown25/confluent-connect-util.git
 cd confluent-connect-util
 
 # Install dependencies
@@ -528,8 +501,7 @@ The generated Terraform uses direct `confluent_connector` resources with:
 - **Kafka Cluster**: Block with `id` attribute (`var.kafka_cluster.id`)
 - **Config Maps**: Separate `config_sensitive` and `config_nonsensitive` maps
 - **Lifecycle**: Automatic ignore_changes for auto-managed Confluent Cloud attributes
-- **Topics**: Uses `join()` function to flatten arrays into comma-separated strings
-- **Data Formats**: References to `local.schema_formats.*` for schema registry formats
+- **Topics**: A placeholder in `topics` for sinks
 
 ## Security Considerations
 
@@ -560,7 +532,7 @@ This project is licensed under the terms specified in the [LICENSE](LICENSE) fil
 
 ## Support
 
-For issues, questions, or contributions, please open an issue on the [GitHub repository](https://github.com/yourusername/confluent-connect-util/issues).
+For issues, questions, or contributions, please open an issue on the [GitHub repository](https://github.com/brbrown25/confluent-connect-util/issues).
 
 ## Acknowledgments
 
@@ -568,4 +540,4 @@ For issues, questions, or contributions, please open an issue on the [GitHub rep
 - Uses [clap](https://github.com/clap-rs/clap) for CLI parsing
 - Uses [dialoguer](https://github.com/console-rs/dialoguer) for interactive prompts
 - Uses [hcl-rs](https://github.com/martinohmann/hcl-rs) for HCL parsing and generation
-- Integrates with Confluent Cloud APIs
+- Connector options come from the [Confluent documentation](https://docs.confluent.io/)
