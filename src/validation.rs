@@ -34,3 +34,23 @@ pub fn is_placeholder(value: &str) -> bool {
 pub fn is_unresolved(value: &str) -> bool {
     value.contains("${")
 }
+
+/// Escapes control characters and bidirectional overrides so file content cannot drive the terminal.
+pub fn escape_control_chars(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        let unsafe_char = character.is_control()
+            || matches!(
+                character,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            );
+        if unsafe_char {
+            for escaped_char in character.escape_default() {
+                escaped.push(escaped_char);
+            }
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}

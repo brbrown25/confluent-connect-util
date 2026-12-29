@@ -6,7 +6,7 @@ use crate::types::{
     ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, DataFormat, Platform,
     TerraformConfigOptions, TerraformExtras,
 };
-use crate::validation::{is_unresolved, Report};
+use crate::validation::{escape_control_chars, is_unresolved, Report};
 use dialoguer::{theme::ColorfulTheme, FuzzySelect, Input, Select};
 use hcl::{expr::TraversalOperator, Body, Expression};
 use std::collections::HashMap;
@@ -713,8 +713,8 @@ impl ConnectUtilApp {
                 let labels = block.labels();
                 if labels.len() >= 2 && labels[0].as_str() == "confluent_connector" {
                     connector_count += 1;
-                    let resource_name = labels[1].as_str();
-                    self.validate_resource_block(block.body(), resource_name)?;
+                    let resource_name = escape_control_chars(labels[1].as_str());
+                    self.validate_resource_block(block.body(), &resource_name)?;
                 }
             } else if block.identifier() == "module" {
                 // Check if this module has connector configuration by looking for config_nonsensitive
@@ -725,11 +725,11 @@ impl ConnectUtilApp {
                     module_count += 1;
                     let labels = block.labels();
                     let module_name = if !labels.is_empty() {
-                        labels[0].as_str()
+                        escape_control_chars(labels[0].as_str())
                     } else {
-                        "unknown"
+                        "unknown".to_string()
                     };
-                    self.validate_module_block(block.body(), module_name)?;
+                    self.validate_module_block(block.body(), &module_name)?;
                 }
             }
         }
@@ -1092,7 +1092,7 @@ fn print_report(
         println!("📋 Configuration Summary:");
         println!(
             "  Connector: {}",
-            definition.map_or(&config.connector_class, |d| &d.display_name)
+            escape_control_chars(definition.map_or(&config.connector_class, |d| &d.display_name))
         );
         println!("  Non-sensitive configs: {} fields", config.config.len());
         println!(
@@ -1102,11 +1102,11 @@ fn print_report(
     } else {
         println!("❌ Configuration validation failed:");
         for error in &report.errors {
-            println!("  {}", error);
+            println!("  {}", escape_control_chars(error));
         }
     }
     for warning in &report.warnings {
-        println!("  ⚠️  {}", warning);
+        println!("  ⚠️  {}", escape_control_chars(warning));
     }
 }
 
@@ -1119,10 +1119,11 @@ fn unknown_connector_message(class: &str) -> String {
             .collect()
     };
     let wanted = normalize(class);
+    let escaped = escape_control_chars(class);
     if ConnectorDefinition::get_platform_connector(Platform::Oss, class).is_some() {
         return format!(
             "Unknown connector: {}. It is a self-managed connector; use --platform oss",
-            class
+            escaped
         );
     }
     match ConnectorDefinition::get_all_connectors()
@@ -1131,9 +1132,10 @@ fn unknown_connector_message(class: &str) -> String {
     {
         Some(connector) => format!(
             "Unknown connector: {}. Did you mean '{}'?",
-            class, connector.name
+            escaped,
+            escape_control_chars(&connector.name)
         ),
-        None => format!("Unknown connector: {}", class),
+        None => format!("Unknown connector: {}", escaped),
     }
 }
 
@@ -2503,6 +2505,24 @@ resource "confluent_connector" "c" {{
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_unknown_connector_message_escapes_control_characters() {
+        let message = unknown_connector_message("Bad\u{1b}[31m");
+        assert!(!message.contains('\u{1b}'));
+        assert!(message.contains("\\"));
+    }
+
+    #[tokio::test]
+    async fn test_parse_error_escapes_control_characters() {
+        let content = "resource \"confluent_connector\" \"c\" {\n  config_nonsensitive = {\n    \"name\" = \"bad\u{1b}[31m\" oops\n  }\n}\n";
+        let error = validate(ConnectUtilApp::new().await.unwrap(), content)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains('\u{1b}'));
+        assert!(error.contains("Failed to parse Terraform file"));
     }
 
     #[test]
