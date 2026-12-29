@@ -336,12 +336,6 @@ impl ConnectUtilApp {
 
             let definition =
                 ConnectorDefinition::get_platform_connector(self.platform, &config.connector_class);
-            if definition.is_none() && self.platform == Platform::Cloud {
-                return Err(ConnectUtilError::Config(unknown_connector_message(
-                    &config.connector_class,
-                )));
-            }
-
             let report = self.check_config(config, definition.as_ref(), *partial);
             print_report(config, definition.as_ref(), &report);
             if !report.is_valid() {
@@ -371,6 +365,23 @@ impl ConnectUtilApp {
                 report
                     .warnings
                     .extend(definition.unknown_option_warnings(&all_config));
+            }
+            None if self.platform == Platform::Cloud
+                && ConnectorDefinition::get_platform_connector(
+                    Platform::Oss,
+                    &config.connector_class,
+                )
+                .is_some() =>
+            {
+                report.error(format!(
+                    "'{}' is a self-managed connector; use --platform oss",
+                    config.connector_class
+                ))
+            }
+            // Custom connectors are allowed on Confluent Cloud too; check what we can and
+            // report the unknown class without stopping the rest of the file.
+            None if self.platform == Platform::Cloud => {
+                report.warning(unknown_connector_message(&config.connector_class))
             }
             // Self-managed workers can run any plugin, so this is not an error by itself.
             None if ConnectorDefinition::get_connector_by_name(&config.connector_class)
@@ -1991,31 +2002,32 @@ resource "confluent_connector" "test" {
     async fn test_validate_connector_unknown_connector() {
         let mut app = ConnectUtilApp::new().await.unwrap();
 
-        // Create a temporary file with unknown connector
+        // Custom connectors are accepted with a warning, and the file still validates.
         let temp_dir = std::env::temp_dir();
         let temp_file = temp_dir.join("unknown.tf");
         std::fs::write(
             &temp_file,
             r#"
-        module "test_connector" {
-          config_sensitive = {
-            "connection.password" = "secret_password"
-          }
-          config_nonsensitive = {
-            "connector.class" = "UnknownConnector"
-            "connection.host" = "localhost"
-          }
-        }
+resource "confluent_connector" "test_connector" {
+  status = "RUNNING"
+  environment {
+    id = var.environment_id
+  }
+  kafka_cluster {
+    id = var.kafka_cluster.id
+  }
+  config_sensitive = {}
+  config_nonsensitive = {
+    "connector.class" = "UnknownConnector"
+    "connection.host" = "localhost"
+  }
+}
         "#,
         )
         .unwrap();
 
         let result = app.validate_connector(temp_file.to_str().unwrap()).await;
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Unknown connector"));
+        assert!(result.is_ok(), "{result:?}");
 
         // Clean up
         std::fs::remove_file(&temp_file).unwrap();
@@ -2590,6 +2602,61 @@ resource "confluent_connector" "{name}" {{
         assert_eq!(
             report.errors.iter().filter(|e| *e == missing_name).count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cloud_unknown_connector_does_not_stop_later_connectors() {
+        let custom = r#"
+resource "confluent_connector" "custom" {
+  status = "RUNNING"
+  environment {
+    id = var.environment_id
+  }
+  kafka_cluster {
+    id = var.kafka_cluster.id
+  }
+  config_sensitive = {}
+  config_nonsensitive = {
+    "connector.class" = "UnknownCustomConnector"
+  }
+}
+"#;
+        assert!(validate(ConnectUtilApp::new().await.unwrap(), custom)
+            .await
+            .is_ok());
+        assert!(validate(strict(Platform::Cloud).await, custom)
+            .await
+            .is_ok());
+
+        let broken = r#"
+resource "confluent_connector" "broken" {
+  status = "RUNNING"
+  environment {
+    id = var.environment_id
+  }
+  kafka_cluster {
+    id = var.kafka_cluster.id
+  }
+  config_sensitive = {}
+  config_nonsensitive = {
+    "connector.class" = "PostgresSink"
+  }
+}
+"#;
+        let mixed = format!("{custom}\n{broken}");
+        let error = validate(strict(Platform::Cloud).await, &mixed)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ConnectUtilError::Validation(_)),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("1 connector configuration(s) are invalid"),
+            "{error}"
         );
     }
 }
