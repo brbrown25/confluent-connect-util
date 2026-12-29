@@ -114,15 +114,30 @@ Everything else that is left open becomes a placeholder.
 The result is printed, or written to the file given with `--output`. Replace each `<REPLACE_WITH_...>`
 placeholder, and add the credentials and other options your connector needs.
 
-#### Generate with Command-Line Arguments
+#### Generate Without Prompts
 
-You can give the name and output file up front. The connector itself is always chosen interactively:
+Name the connector with `--connector`, and nothing is asked. Use this in scripts:
 
 ```bash
 connect-util generate \
-  --name my-postgres-source \
-  --output my-connector.tf
+  --name orders-sink \
+  --connector PostgresSink \
+  --topics orders,refunds \
+  --input-format AVRO \
+  --set connection.host=var.db_host \
+  --set tasks.max=2 \
+  --output orders-sink.tf
 ```
+
+`--set` takes any documented option and rejects unknown names and invalid values. Values such as
+`var.db_host` and `local.db_host` become Terraform references. Do not pass secrets this way: they end up in
+your shell history and in the file.
+
+Add `--standalone` to get a file that works by itself. It also has the provider requirement and a variable
+for everything the connector refers to, and it takes secrets from sensitive variables instead of
+placeholders.
+
+An existing output file is only replaced with `--force`.
 
 #### Validate Connector Configuration
 
@@ -193,6 +208,12 @@ Generate Terraform configuration for a connector.
 **Options:**
 - `-n, --name <NAME>`: Connector name (optional - will prompt if not provided)
 - `-o, --output <OUTPUT>`: Output file path (optional - prints to the terminal if not provided)
+- `--force`: Replace the output file if it exists
+- `--connector <CLASS>`: Connector class, as shown by `list-plugins`. Needs `--name`; nothing is asked
+- `--topics <TOPICS>`: Topics for a sink, separated by commas
+- `--input-format <FORMAT>`, `--output-format <FORMAT>`: Data formats
+- `--set <NAME=VALUE>`: Set an option. Can be repeated
+- `--standalone`: Also write the provider requirement and variables, and use variables for secrets
 
 **Example:**
 ```bash
@@ -247,6 +268,7 @@ resource "confluent_connector" "my_connector" {
     "connector.class" = "S3_SINK"
     name = "my-connector"
     "kafka.auth.mode" = "SERVICE_ACCOUNT"
+    "kafka.service.account.id" = var.service_account_id
     topics = join(",", ["orders", "users"])
     "s3.bucket.name" = "<REPLACE_WITH_BUCKET_NAME>"
     "input.data.format" = "AVRO"
@@ -257,16 +279,15 @@ resource "confluent_connector" "my_connector" {
 
   lifecycle {
     ignore_changes = [
-      "config_nonsensitive[\"kafka.deployment.type\"]",
+      config_nonsensitive["kafka.deployment.type"],
       # ... other attributes that Confluent Cloud manages
     ]
   }
 }
 ```
 
-Declare the `status`, `environment_id` and `kafka_cluster` variables yourself. The service account ID
-(`kafka.service.account.id`) is not generated yet
-([#52](https://github.com/brbrown25/confluent-connect-util/issues/52)), so add that too.
+Declare the `status`, `environment_id`, `kafka_cluster` and `service_account_id` variables yourself, or use
+`--standalone`.
 
 ## Supported Connectors
 

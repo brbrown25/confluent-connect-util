@@ -1,39 +1,43 @@
 use crate::error::ConnectUtilError;
 use crate::types::{
     ConnectorDefinition, ConnectorType, DataFormat, Platform, TerraformConfigOptions,
+    TerraformExtras,
 };
 use crate::{connectors::catalog_entry, kafka_connect::placeholder_for};
-use hcl::{Block, Body, Expression, Identifier, Object, ObjectKey, Traversal, Variable};
+use hcl::{
+    expr::TraversalOperator, Block, Body, Expression, FuncCall, Identifier, Object, ObjectKey,
+    Traversal, Variable,
+};
 
 /// Terraform generator for creating connector configurations
 pub struct TerraformGenerator;
 
 impl TerraformGenerator {
-    /// Generate a complete Terraform configuration for a connector
+    /// Generate a Terraform configuration for a connector, with placeholders to fill in
     pub fn generate_connector_config(
         &self,
         options: TerraformConfigOptions,
     ) -> Result<String, ConnectUtilError> {
-        let resource_name = options.connector_name.replace('-', "_");
+        self.generate_with_extras(options, &TerraformExtras::default())
+    }
+
+    /// Generate a Terraform configuration for a connector, with additions
+    pub fn generate_with_extras(
+        &self,
+        options: TerraformConfigOptions,
+        extras: &TerraformExtras,
+    ) -> Result<String, ConnectUtilError> {
+        let resource_name = terraform_name(&options.connector_name);
 
         // Build config_sensitive map as Expression::Object
         let mut config_sensitive_obj = Object::new();
         for sensitive_config in Self::sensitive_configs_to_emit(&options.connector) {
-            // Use Expression::String for keys with dots or special characters
-            let key = if sensitive_config.contains('.') {
-                ObjectKey::Expression(Expression::String(sensitive_config.clone()))
+            let value = if extras.standalone {
+                var(&terraform_name(sensitive_config))
             } else {
-                ObjectKey::Identifier(Identifier::new(sensitive_config.clone()).map_err(|e| {
-                    ConnectUtilError::Terraform(format!(
-                        "Invalid identifier '{}': {}",
-                        sensitive_config, e
-                    ))
-                })?)
+                Expression::String("<REPLACE_WITH_ACTUAL_VALUE>".to_string())
             };
-            config_sensitive_obj.insert(
-                key,
-                Expression::String("<REPLACE_WITH_ACTUAL_VALUE>".to_string()),
-            );
+            config_sensitive_obj.insert(Self::make_object_key(sensitive_config), value);
         }
 
         // Build config_nonsensitive map as Expression::Object
@@ -49,6 +53,10 @@ impl TerraformGenerator {
         config_nonsensitive_obj.insert(
             Self::make_object_key("kafka.auth.mode"),
             Expression::String("SERVICE_ACCOUNT".to_string()),
+        );
+        config_nonsensitive_obj.insert(
+            Self::make_object_key("kafka.service.account.id"),
+            var("service_account_id"),
         );
         config_nonsensitive_obj.insert(
             Self::make_object_key("kafka.deployment.type"),
@@ -159,46 +167,56 @@ impl TerraformGenerator {
             Expression::String("1".to_string()),
         );
 
-        // Build the resource block
+        for (name, value) in &extras.settings {
+            let map = if options.connector.sensitive_configs.contains(name) {
+                &mut config_sensitive_obj
+            } else {
+                &mut config_nonsensitive_obj
+            };
+            map.insert(Self::make_object_key(name), setting_value(value));
+        }
+
+        let mut body = Body::builder();
+        if extras.standalone {
+            let secrets: Vec<String> = config_sensitive_obj
+                .values()
+                .filter_map(variable_name)
+                .collect();
+            for block in standalone_blocks(&secrets) {
+                body = body.add_block(block);
+            }
+        }
+
+        // Attributes that Confluent Cloud sets by itself
+        let ignored = [
+            "kafka.deployment.type",
+            "kafka.max.partition.validation.disable",
+            "kafka.max.partition.validation.enable",
+            "kafka.max.partition.validation",
+        ]
+        .map(|name| {
+            Traversal::builder(Variable::unchecked("config_nonsensitive"))
+                .index(name)
+                .build()
+                .into()
+        });
         let resource_block = Block::builder("resource")
             .add_label("confluent_connector")
             .add_label(resource_name)
-            .add_attribute((
-                "status",
-                Traversal::builder(Variable::new("var").map_err(|e| {
-                    ConnectUtilError::Terraform(format!("Invalid variable name 'var': {}", e))
-                })?)
-                .attr("status")
-                .build(),
-            ))
+            .add_attribute(("status", var("status")))
             .add_block(
                 Block::builder("environment")
-                    .add_attribute((
-                        "id",
-                        Traversal::builder(Variable::new("var").map_err(|e| {
-                            ConnectUtilError::Terraform(format!(
-                                "Invalid variable name 'var': {}",
-                                e
-                            ))
-                        })?)
-                        .attr("environment_id")
-                        .build(),
-                    ))
+                    .add_attribute(("id", var("environment_id")))
                     .build(),
             )
             .add_block(
                 Block::builder("kafka_cluster")
                     .add_attribute((
                         "id",
-                        Traversal::builder(Variable::new("var").map_err(|e| {
-                            ConnectUtilError::Terraform(format!(
-                                "Invalid variable name 'var': {}",
-                                e
-                            ))
-                        })?)
-                        .attr("kafka_cluster")
-                        .attr("id")
-                        .build(),
+                        Traversal::builder(Variable::unchecked("var"))
+                            .attr("kafka_cluster")
+                            .attr("id")
+                            .build(),
                     ))
                     .build(),
             )
@@ -209,32 +227,12 @@ impl TerraformGenerator {
             ))
             .add_block(
                 Block::builder("lifecycle")
-                    .add_attribute((
-                        "ignore_changes",
-                        Expression::Array(vec![
-                            Expression::String(
-                                "config_nonsensitive[\"kafka.deployment.type\"]".to_string(),
-                            ),
-                            Expression::String(
-                                "config_nonsensitive[\"kafka.max.partition.validation.disable\"]"
-                                    .to_string(),
-                            ),
-                            Expression::String(
-                                "config_nonsensitive[\"kafka.max.partition.validation.enable\"]"
-                                    .to_string(),
-                            ),
-                            Expression::String(
-                                "config_nonsensitive[\"kafka.max.partition.validation\"]"
-                                    .to_string(),
-                            ),
-                        ]),
-                    ))
+                    .add_attribute(("ignore_changes", Expression::Array(ignored.to_vec())))
                     .build(),
             )
             .build();
 
-        // Build the main body
-        let body = Body::builder().add_block(resource_block).build();
+        let body = body.add_block(resource_block).build();
 
         // Serialize to HCL string
         let hcl_string = hcl::to_string(&body)
@@ -253,18 +251,41 @@ impl TerraformGenerator {
     }
 
     /// Connectors have many optional secrets (TLS keys, alternative credentials). For connectors in
-    /// the catalog, emit only the ones the documented examples use.
+    /// the catalog, emit the ones the documented examples use. Some examples leave out the password,
+    /// in which case the one that belongs to the user name is emitted.
     fn sensitive_configs_to_emit(connector: &ConnectorDefinition) -> Vec<&String> {
         let examples = catalog_entry(Platform::Cloud, &connector.connector_class)
             .map(|entry| &entry.example_configs)
             .filter(|examples| !examples.is_empty());
-        connector
-            .sensitive_configs
-            .iter()
-            .filter(|name| match examples {
-                // The generated configuration uses a service account instead of an API key.
-                Some(examples) => examples.contains(name) && !name.starts_with("kafka.api."),
-                None => true,
+        let Some(examples) = examples else {
+            return connector.sensitive_configs.iter().collect();
+        };
+        // The generated configuration uses a service account instead of an API key.
+        let secrets = || {
+            connector
+                .sensitive_configs
+                .iter()
+                .filter(|name| !name.starts_with("kafka.api."))
+        };
+        let in_examples: Vec<&String> = secrets().filter(|name| examples.contains(name)).collect();
+        // Connectors with an `auth.type` do not authenticate unless it is set.
+        if !in_examples.is_empty() || connector.option("auth.type").is_some() {
+            return in_examples;
+        }
+        let user_names = |prefix: &str| [format!("{prefix}.user"), format!("{prefix}.username")];
+        let prefix = secrets().find_map(|name| {
+            name.strip_suffix(".password").filter(|prefix| {
+                user_names(prefix)
+                    .iter()
+                    .any(|user| connector.option(user).is_some())
+            })
+        });
+        secrets()
+            .filter(|name| match prefix {
+                Some(prefix) => {
+                    **name == format!("{prefix}.password") || user_names(prefix).contains(name)
+                }
+                None => name.as_str() == "snowflake.private.key",
             })
             .collect()
     }
@@ -777,9 +798,178 @@ impl TerraformGenerator {
     }
 }
 
+/// Turns any text into a valid Terraform name
+fn terraform_name(text: &str) -> String {
+    let name: String = text
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        name
+    } else {
+        format!("c_{name}")
+    }
+}
+
+/// `var.<name>`
+fn var(name: &str) -> Expression {
+    Traversal::builder(Variable::unchecked("var"))
+        .attr(name)
+        .build()
+        .into()
+}
+
+/// The `<name>` of a plain `var.<name>`
+fn variable_name(value: &Expression) -> Option<String> {
+    let Expression::Traversal(traversal) = value else {
+        return None;
+    };
+    match (&traversal.expr, traversal.operators.as_slice()) {
+        (Expression::Variable(root), [TraversalOperator::GetAttr(name)])
+            if root.as_str() == "var" =>
+        {
+            Some(name.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// A value from the command line: a reference to a variable or local, or else plain text
+fn setting_value(value: &str) -> Expression {
+    let is_reference = |expr: &Expression| match expr {
+        Expression::Traversal(traversal) => match &traversal.expr {
+            Expression::Variable(root) => ["var", "local"].contains(&root.as_str()),
+            _ => false,
+        },
+        _ => false,
+    };
+    hcl::from_str::<Body>(&format!("value = {value}\n"))
+        .ok()
+        .and_then(|body| body.attributes().next().map(|attr| attr.expr().clone()))
+        .filter(is_reference)
+        .unwrap_or_else(|| Expression::String(value.to_string()))
+}
+
+/// The provider requirement and the variables that a generated connector refers to
+fn standalone_blocks(secrets: &[String]) -> Vec<Block> {
+    let string = || Expression::from(Variable::unchecked("string"));
+    let provider = Expression::Object(Object::from([(
+        ObjectKey::from(Identifier::unchecked("source")),
+        Expression::from("confluentinc/confluent"),
+    )]));
+    let cluster = Object::from([(ObjectKey::from(Identifier::unchecked("id")), string())]);
+    let variable = |name: &str, kind: Expression| {
+        Block::builder("variable")
+            .add_label(name)
+            .add_attribute(("type", kind))
+    };
+
+    let mut blocks = vec![
+        Block::builder("terraform")
+            .add_block(
+                Block::builder("required_providers")
+                    .add_attribute(("confluent", provider))
+                    .build(),
+            )
+            .build(),
+        variable("status", string())
+            .add_attribute(("default", "RUNNING"))
+            .build(),
+        variable("environment_id", string()).build(),
+        variable(
+            "kafka_cluster",
+            FuncCall::builder("object").arg(cluster).build().into(),
+        )
+        .build(),
+        variable("service_account_id", string()).build(),
+    ];
+    let mut declared: Vec<&String> = Vec::new();
+    for secret in secrets {
+        if !declared.contains(&secret) {
+            declared.push(secret);
+            blocks.push(
+                variable(secret, string())
+                    .add_attribute(("sensitive", true))
+                    .build(),
+            );
+        }
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_are_generated() {
+        for connector in ConnectorDefinition::get_all_connectors() {
+            let terraform = generate(&connector.name, &[], [None, None]);
+            assert!(terraform.contains("var.service_account_id"));
+        }
+        let secrets = |class: &str| {
+            let connector = ConnectorDefinition::get_connector_by_name(class).unwrap();
+            TerraformGenerator::sensitive_configs_to_emit(&connector)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(secrets("MySqlSink"), ["connection.password"]);
+        assert_eq!(secrets("PostgresCdcSourceV2"), ["database.password"]);
+        assert_eq!(secrets("MqttSource"), ["mqtt.password", "mqtt.username"]);
+        assert_eq!(secrets("SnowflakeSink"), ["snowflake.private.key"]);
+        assert_eq!(
+            secrets("S3_SINK"),
+            ["aws.access.key.id", "aws.secret.access.key"]
+        );
+        // No authentication by default
+        assert!(secrets("HttpSink").is_empty());
+    }
+
+    #[test]
+    fn standalone_output_declares_every_variable_it_uses() {
+        for connector in ConnectorDefinition::get_all_connectors() {
+            let terraform = TerraformGenerator
+                .generate_with_extras(
+                    TerraformConfigOptions {
+                        connector_name: "1 name".to_string(),
+                        connector: connector.clone(),
+                        topics: vec![],
+                        input_data_format: None,
+                        output_data_format: None,
+                    },
+                    &TerraformExtras {
+                        standalone: true,
+                        ..TerraformExtras::default()
+                    },
+                )
+                .unwrap();
+            assert!(terraform.contains("\"confluent_connector\" \"c_1_name\""));
+            assert!(!terraform.contains("<REPLACE_WITH_ACTUAL_VALUE>"));
+            for reference in terraform.split("var.").skip(1) {
+                let name: String = reference
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                assert!(
+                    terraform.contains(&format!("variable \"{name}\"")),
+                    "{} {name}",
+                    connector.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_variables_and_locals_become_references() {
+        let text = |value: &str| hcl::format::to_string(&setting_value(value)).unwrap();
+        for reference in ["var.a", "local.a.b", "var.list[0]"] {
+            assert_eq!(text(reference), reference);
+        }
+        for literal in ["a", "1", "true", "file.path", "var.a + 1", "a\nb = 1", ""] {
+            assert!(text(literal).starts_with('"'), "{literal}");
+        }
+    }
 
     fn generate(class: &str, topics: &[&str], formats: [Option<DataFormat>; 2]) -> String {
         let [input_data_format, output_data_format] = formats;

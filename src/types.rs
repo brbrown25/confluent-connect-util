@@ -33,6 +33,17 @@ pub enum Platform {
 pub struct ConnectorOptions {
     pub name: Option<String>,
     pub output: Option<String>,
+    /// Replace the output file if it exists.
+    pub force: bool,
+    /// Connector class. When set, nothing is asked.
+    pub connector: Option<String>,
+    pub topics: Vec<String>,
+    pub input_format: Option<DataFormat>,
+    pub output_format: Option<DataFormat>,
+    /// Option names and values that replace the generated ones.
+    pub settings: Vec<(String, String)>,
+    /// Also write the provider requirement and the variables, and use variables for secrets.
+    pub standalone: bool,
 }
 
 // Terraform Types
@@ -43,6 +54,15 @@ pub struct TerraformConfigOptions {
     pub topics: Vec<String>,
     pub input_data_format: Option<DataFormat>,
     pub output_data_format: Option<DataFormat>,
+}
+
+/// Additions to a generated Terraform configuration
+#[derive(Debug, Default)]
+pub struct TerraformExtras {
+    /// Option names and values that replace the generated ones
+    pub settings: Vec<(String, String)>,
+    /// Write the provider requirement and the variables, and use variables for secrets
+    pub standalone: bool,
 }
 
 // Connector Definition Types
@@ -64,7 +84,8 @@ pub enum ConnectorType {
     Sink,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DataFormat {
     Avro,
     Json,
@@ -219,6 +240,7 @@ mod tests {
         let options = ConnectorOptions {
             name: Some("test-connector".to_string()),
             output: Some("output.tf".to_string()),
+            ..ConnectorOptions::default()
         };
 
         assert_eq!(options.name, Some("test-connector".to_string()));

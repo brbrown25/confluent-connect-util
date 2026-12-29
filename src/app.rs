@@ -4,12 +4,13 @@ use crate::smt::{self, SmtContext};
 use crate::terraform::TerraformGenerator;
 use crate::types::{
     ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, DataFormat, Platform,
-    TerraformConfigOptions,
+    TerraformConfigOptions, TerraformExtras,
 };
 use crate::validation::{is_unresolved, Report};
 use dialoguer::{theme::ColorfulTheme, FuzzySelect, Input, Select};
 use hcl::{expr::TraversalOperator, Body, Expression};
 use std::collections::HashMap;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 /// How many `merge` calls and locals to follow before giving up.
@@ -132,28 +133,115 @@ impl ConnectUtilApp {
         generator.generate_connector_config(terraform_options)
     }
 
-    #[cfg(not(tarpaulin_include))]
-    pub async fn generate_terraform_interactive(
-        &mut self,
-        options: ConnectorOptions,
-    ) -> Result<(), ConnectUtilError> {
+    /// Writes a starting configuration. Asks for whatever `options` leaves open, unless it names the
+    /// connector.
+    pub async fn generate(&mut self, options: ConnectorOptions) -> Result<(), ConnectUtilError> {
+        // Check this first, so that nobody answers every question in vain.
+        if let Some(path) = &options.output {
+            if !options.force && Path::new(path).exists() {
+                return Err(file_exists(path));
+            }
+        }
+
+        let (output_path, force) = (options.output.clone(), options.force);
+        let options = match options.connector {
+            Some(_) => options,
+            None => self.ask_for_options(options)?,
+        };
+        let output = self.render(options)?;
+
         // Only the configuration goes to stdout, so that it can be redirected to a file.
-        eprintln!("🚀 Welcome to the Kafka Connect Terraform Generator!");
+        match output_path {
+            Some(path) => {
+                write_file(&path, &output, force)?;
+                println!("✅ Configuration written to: {path}");
+            }
+            None => print!("{output}"),
+        }
+        Ok(())
+    }
+
+    /// Generates the configuration for the connector named in `options`
+    pub fn render(&self, options: ConnectorOptions) -> Result<String, ConnectUtilError> {
+        let missing = |what: &str| ConnectUtilError::Config(format!("{what} is required"));
+        let name = options.name.ok_or_else(|| missing("The connector name"))?;
+        let class = options.connector.ok_or_else(|| missing("A connector"))?;
+        let connector = ConnectorDefinition::get_platform_connector(self.platform, &class)
+            .ok_or_else(|| {
+                ConnectUtilError::Config(match self.platform {
+                    Platform::Cloud => unknown_connector_message(&class),
+                    Platform::Oss => format!("Unknown connector: {class}"),
+                })
+            })?;
+
+        let topics = parse_topics(&options.topics.join(",")).map_err(ConnectUtilError::Config)?;
+        if !topics.is_empty() && !self.takes_topics(&connector) {
+            return Err(ConnectUtilError::Config(format!(
+                "{class} does not have a 'topics' option"
+            )));
+        }
+        for (direction, format) in [
+            ("input", &options.input_format),
+            ("output", &options.output_format),
+        ] {
+            let option = format!("{direction}.data.format");
+            if format.is_some()
+                && (self.platform == Platform::Oss || connector.option(&option).is_none())
+            {
+                return Err(ConnectUtilError::Config(format!(
+                    "{class} does not have an '{option}' option"
+                )));
+            }
+        }
+        check_settings(&connector, &options.settings)?;
+
+        match self.platform {
+            Platform::Cloud => TerraformGenerator.generate_with_extras(
+                TerraformConfigOptions {
+                    connector_name: name,
+                    connector,
+                    topics,
+                    input_data_format: options.input_format,
+                    output_data_format: options.output_format,
+                },
+                &TerraformExtras {
+                    settings: options.settings,
+                    standalone: options.standalone,
+                },
+            ),
+            Platform::Oss if options.standalone => Err(ConnectUtilError::Config(
+                "--standalone only applies to Terraform".to_string(),
+            )),
+            Platform::Oss => kafka_connect::generate(&name, &connector, &topics, &options.settings),
+        }
+    }
+
+    fn takes_topics(&self, connector: &ConnectorDefinition) -> bool {
+        match self.platform {
+            Platform::Cloud => connector.option("topics").is_some(),
+            Platform::Oss => connector.connector_type == ConnectorType::Sink,
+        }
+    }
+
+    /// Asks for the connector, and for everything else that was not given on the command line
+    #[cfg(not(tarpaulin_include))]
+    fn ask_for_options(
+        &self,
+        mut options: ConnectorOptions,
+    ) -> Result<ConnectorOptions, ConnectUtilError> {
+        eprintln!("🚀 Welcome to the Kafka Connect configuration generator!");
         eprintln!();
 
-        // Step 1: Get connector name
-        let connector_name = if let Some(name) = options.name {
-            name
-        } else {
-            Input::with_theme(&ColorfulTheme::default())
+        if options.name.is_none() {
+            let name: String = Input::with_theme(&ColorfulTheme::default())
                 .with_prompt("Enter connector name")
                 .interact()
                 .map_err(|e| {
                     ConnectUtilError::Config(format!("Failed to get connector name: {}", e))
-                })?
-        };
+                })?;
+            options.name = Some(name);
+        }
 
-        // Step 2: Get connector type
         let connector_type = Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Select connector type")
             .items(["Source", "Sink"])
@@ -161,24 +249,17 @@ impl ConnectUtilApp {
             .map_err(|e| {
                 ConnectUtilError::Config(format!("Failed to select connector type: {}", e))
             })?;
-
-        let connector_type_enum = match connector_type {
+        let connector_type = match connector_type {
             0 => ConnectorType::Source,
-            1 => ConnectorType::Sink,
-            _ => {
-                return Err(ConnectUtilError::Config(
-                    "Invalid connector type selection".to_string(),
-                ))
-            }
+            _ => ConnectorType::Sink,
         };
 
-        // Step 4: Get connector selection with fuzzy search
-        let available_connectors: Vec<ConnectorDefinition> =
+        let connectors: Vec<ConnectorDefinition> =
             ConnectorDefinition::get_platform_connectors(self.platform)
                 .into_iter()
-                .filter(|connector| connector.connector_type == connector_type_enum)
+                .filter(|connector| connector.connector_type == connector_type)
                 .collect();
-        let connector_names: Vec<String> = available_connectors
+        let names: Vec<String> = connectors
             .iter()
             .map(|c| match self.platform {
                 Platform::Cloud => c.display_name.clone(),
@@ -186,55 +267,26 @@ impl ConnectUtilApp {
                 Platform::Oss => format!("{} ({})", c.display_name, c.connector_class),
             })
             .collect();
-
         let selection = FuzzySelect::with_theme(&ColorfulTheme::default())
             .with_prompt("Select connector (type to search)")
-            .items(&connector_names)
+            .items(&names)
             .interact()
             .map_err(|e| ConnectUtilError::Config(format!("Failed to select connector: {}", e)))?;
+        let connector = &connectors[selection];
+        options.connector = Some(connector.connector_class.clone());
 
-        let selected_connector = &available_connectors[selection];
-
-        // Step 5: Topics and data formats, all of which can be skipped
-        let takes_topics = match self.platform {
-            Platform::Cloud => selected_connector.option("topics").is_some(),
-            Platform::Oss => connector_type_enum == ConnectorType::Sink,
-        };
-        let topics = if takes_topics {
-            prompt_topics()?
-        } else {
-            vec![]
-        };
-
-        // Step 6: Generate the configuration
-        let (kind, output) = match self.platform {
-            Platform::Cloud => {
-                let terraform_options = TerraformConfigOptions {
-                    connector_name,
-                    connector: selected_connector.clone(),
-                    topics,
-                    input_data_format: prompt_format(selected_connector, "input")?,
-                    output_data_format: prompt_format(selected_connector, "output")?,
-                };
-                let output = TerraformGenerator.generate_connector_config(terraform_options)?;
-                ("Terraform", output)
-            }
-            Platform::Oss => (
-                "Kafka Connect",
-                kafka_connect::generate(&connector_name, selected_connector, &topics)?,
-            ),
-        };
-
-        // Step 7: Output configuration
-        if let Some(output_path) = options.output {
-            std::fs::write(&output_path, &output)?;
-            println!("✅ {} configuration written to: {}", kind, output_path);
-        } else {
-            eprintln!("📄 Generated {} Configuration:", kind);
-            print!("{}", output);
+        if options.topics.is_empty() && self.takes_topics(connector) {
+            options.topics = prompt_topics()?;
         }
-
-        Ok(())
+        if self.platform == Platform::Cloud {
+            if options.input_format.is_none() {
+                options.input_format = prompt_format(connector, "input")?;
+            }
+            if options.output_format.is_none() {
+                options.output_format = prompt_format(connector, "output")?;
+            }
+        }
+        Ok(options)
     }
 
     /// Validates a connector configuration file: Terraform for Confluent Cloud, JSON for
@@ -933,6 +985,44 @@ fn is_custom(config: &HashMap<String, String>) -> bool {
         .get("confluent.connector.type")
         .is_some_and(|kind| kind.eq_ignore_ascii_case("CUSTOM"))
         || config.contains_key("confluent.custom.plugin.id")
+}
+
+fn file_exists(path: &str) -> ConnectUtilError {
+    ConnectUtilError::Config(format!("{path} already exists. Use --force to replace it"))
+}
+
+/// Writes a file, without replacing an existing one unless `force` is set
+fn write_file(path: &str, content: &str, force: bool) -> Result<(), ConnectUtilError> {
+    if force {
+        std::fs::write(path, content)?;
+        return Ok(());
+    }
+    match std::fs::File::create_new(path) {
+        Ok(mut file) => Ok(file.write_all(content.as_bytes())?),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(file_exists(path)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Rejects settings that the connector does not have or does not accept
+fn check_settings(
+    connector: &ConnectorDefinition,
+    settings: &[(String, String)],
+) -> Result<(), ConnectUtilError> {
+    let config: HashMap<String, String> = settings
+        .iter()
+        // Terraform references are not known yet
+        .filter(|(_, value)| !value.starts_with("var.") && !value.starts_with("local."))
+        .cloned()
+        .collect();
+    let names: HashMap<String, String> = settings.iter().cloned().collect();
+    let mut problems = connector.unknown_option_warnings(&names);
+    problems.extend(connector.value_errors(&config));
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(ConnectUtilError::Config(problems.join("\n")))
+    }
 }
 
 /// Asks for topics. An empty answer leaves a placeholder.
@@ -1799,6 +1889,7 @@ resource "confluent_connector" "test" {
         let options = ConnectorOptions {
             name: Some("test-connector".to_string()),
             output: Some("test-output.tf".to_string()),
+            ..ConnectorOptions::default()
         };
 
         // This test uses the non-interactive function
@@ -1816,6 +1907,7 @@ resource "confluent_connector" "test" {
         let options = ConnectorOptions {
             name: None, // Missing required field
             output: Some("test-output.tf".to_string()),
+            ..ConnectorOptions::default()
         };
 
         // This should fail because required fields are missing
@@ -2582,6 +2674,110 @@ resource "confluent_connector" "{name}" {{
         for bad in ["a b", "..", "a,\"x\"", "${x}", &"a".repeat(250)] {
             assert!(parse_topics(bad).is_err(), "{bad}");
         }
+    }
+
+    fn sink_options() -> ConnectorOptions {
+        ConnectorOptions {
+            name: Some("my pg".to_string()),
+            connector: Some("PostgresSink".to_string()),
+            ..ConnectorOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_render_uses_every_option() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let setting = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let terraform = app
+            .render(ConnectorOptions {
+                topics: vec!["a".to_string(), "b".to_string()],
+                input_format: Some(DataFormat::JsonSr),
+                settings: vec![
+                    setting("tasks.max", "3"),
+                    setting("connection.host", "local.db.host"),
+                    setting("connection.password", "var.pg_password"),
+                    setting("table.name.format", "${topic}"),
+                ],
+                ..sink_options()
+            })
+            .unwrap();
+        for part in [
+            "resource \"confluent_connector\" \"my_pg\"",
+            "name = \"my pg\"",
+            "\"input.data.format\" = \"JSON_SR\"",
+            "\"tasks.max\" = \"3\"",
+            "\"connection.host\" = local.db.host",
+            "\"connection.password\" = var.pg_password",
+            // `${topic}` is for the connector, so Terraform must not evaluate it.
+            "\"table.name.format\" = \"$${topic}\"",
+            "\"kafka.service.account.id\" = var.service_account_id",
+        ] {
+            assert!(terraform.contains(part), "{part} not in {terraform}");
+        }
+        let configs = app.parse_terraform_configs(&terraform).unwrap();
+        assert_eq!(configs[0].config["topics"], "a,b");
+        assert!(configs[0]
+            .sensitive_config
+            .contains_key("connection.password"));
+    }
+
+    #[tokio::test]
+    async fn test_render_rejects_what_the_connector_does_not_have() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let set = |name: &str, value: &str| ConnectorOptions {
+            settings: vec![(name.to_string(), value.to_string())],
+            ..sink_options()
+        };
+        for (options, message) in [
+            (set("tasks.maxx", "1"), "did you mean 'tasks.max'?"),
+            (set("tasks.maxx", "var.x"), "did you mean 'tasks.max'?"),
+            (set("pk.mode", "nope"), "Invalid value 'nope'"),
+            (
+                ConnectorOptions {
+                    output_format: Some(DataFormat::Avro),
+                    ..sink_options()
+                },
+                "does not have an 'output.data.format'",
+            ),
+            (
+                ConnectorOptions {
+                    connector: Some("DatagenSource".to_string()),
+                    topics: vec!["a".to_string()],
+                    ..sink_options()
+                },
+                "does not have a 'topics' option",
+            ),
+            (
+                ConnectorOptions {
+                    connector: Some("postgressink".to_string()),
+                    ..sink_options()
+                },
+                "Did you mean 'PostgresSink'?",
+            ),
+        ] {
+            let error = app.render(options).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_generate_does_not_replace_a_file_unless_forced() {
+        let mut app = ConnectUtilApp::new().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tf").to_string_lossy().to_string();
+        let options = |force| ConnectorOptions {
+            output: Some(path.clone()),
+            force,
+            ..sink_options()
+        };
+        app.generate(options(false)).await.unwrap();
+        std::fs::write(&path, "mine").unwrap();
+        let error = app.generate(options(false)).await.unwrap_err();
+        assert!(error.to_string().contains("--force"));
+        assert!(write_file(&path, "x", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        app.generate(options(true)).await.unwrap();
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "mine");
     }
 
     #[tokio::test]
