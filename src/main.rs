@@ -10,7 +10,7 @@ use tracing::{info, level_filters::LevelFilter};
 #[derive(Parser)]
 #[command(name = "connect-util")]
 #[command(about = "Interactive Kafka Connect Connector Terraform Generator")]
-#[command(version = "0.1.0")]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -417,6 +417,6 @@ mod tests {
         let cli = Cli::command();
         let version = cli.render_version().to_string();
 
-        assert!(version.contains("0.1.0"));
+        assert!(version.contains(env!("CARGO_PKG_VERSION")));
     }
 }

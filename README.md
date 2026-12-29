@@ -479,36 +479,27 @@ This project uses GitHub Actions for continuous integration and deployment:
   - Testing across multiple platforms
   - Code coverage reporting
 
-- **Release Workflow**: Triggers on version tags
-  - Cross-platform builds (Linux, macOS, Windows)
-  - Automatic release creation
-  - Support for alpha and official releases
+- **Release Please Workflow**: Keeps a release pull request open
+- **Release Workflow**: Builds binaries for Linux, macOS and Windows, and attaches them to the release
 
 ### Release Process
 
-#### Alpha Releases
+[release-please](https://github.com/googleapis/release-please) reads the commits on `main` and keeps a pull
+request open with the next version and the changelog. Merge that pull request to release. The workflow then
+creates the tag and the GitHub release, and adds the binaries, checksums and provenance attestations.
 
-Tag with `-alpha` suffix:
+The version follows from the commit messages, which use
+[Conventional Commits](https://www.conventionalcommits.org/). Until 1.0, `feat:` and breaking changes
+(`feat!:`) raise the minor version, and `fix:` raises the patch version.
+
+It needs **Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**.
+
+To try a build before a release, push an alpha tag. This creates a pre-release:
 
 ```bash
-git tag v0.1.0-alpha.1
-git push origin v0.1.0-alpha.1
+git tag v0.1.0-alpha.3
+git push origin v0.1.0-alpha.3
 ```
-
-#### Official Releases
-
-Tag with version number:
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-The release workflow will automatically:
-1. Build binaries for all supported platforms
-2. Create a GitHub release
-3. Upload all binaries and checksums
-4. Mark alpha releases as pre-releases
 
 ## Contributing
 
@@ -518,7 +509,7 @@ Contributions are welcome! Please follow these steps:
 2. Create a feature branch (`git checkout -b feature/amazing-feature`)
 3. Make your changes
 4. Run tests and linting (`cargo test && cargo clippy`)
-5. Commit your changes (`git commit -m 'Add some amazing feature'`)
+5. Commit your changes with a [Conventional Commits](https://www.conventionalcommits.org/) message (`git commit -m 'feat: add some amazing feature'`)
 6. Push to the branch (`git push origin feature/amazing-feature`)
 7. Open a Pull Request
 
