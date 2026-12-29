@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work, or a connector is checked incorrectly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove passwords, API keys and other secrets from everything you paste here.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Include the command, its output, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Connector configuration
+      description: The smallest Terraform or JSON that shows the problem, without secrets
+      render: text
+  - type: input
+    id: docs
+    attributes:
+      label: Confluent documentation
+      description: If an option is reported incorrectly, a link to the page that documents it
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `connect-util --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - cloud (Confluent Cloud, Terraform)
+        - oss (self-managed, JSON)
+        - Not related to one
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system, and how you installed connect-util

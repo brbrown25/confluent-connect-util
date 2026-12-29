@@ -74,10 +74,7 @@ The documentation has more about [validating](https://brbrown25.github.io/conflu
 
 ## Contributing
 
-Contributions are welcome. Pick an unassigned
-[issue](https://github.com/brbrown25/confluent-connect-util/issues), or open one first for larger changes.
-[Development](docs/src/development.md) explains the setup, and commit messages use
-[Conventional Commits](https://www.conventionalcommits.org/).
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
 
 Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 

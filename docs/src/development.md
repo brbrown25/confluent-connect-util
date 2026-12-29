@@ -175,20 +175,4 @@ The result is in `target/docs/book`.
 
 ## Contributing
 
-Contributions are welcome! Please follow these steps:
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Make your changes
-4. Run tests and linting (`cargo test && cargo clippy`)
-5. Commit your changes with a [Conventional Commits](https://www.conventionalcommits.org/) message (`git commit -m 'feat: add some amazing feature'`)
-6. Push to the branch (`git push origin feature/amazing-feature`)
-7. Open a Pull Request
-
-### Development Guidelines
-
-- Follow Rust conventions and best practices
-- Write tests for new features
-- Update documentation as needed
-- Ensure all tests pass and linting checks succeed
-- Keep commits focused and well-described
+See [CONTRIBUTING.md](https://github.com/brbrown25/confluent-connect-util/blob/main/CONTRIBUTING.md).
