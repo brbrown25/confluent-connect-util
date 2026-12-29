@@ -1,0 +1,16 @@
+[book]
+title = "connect-util"
+description = "Validate and generate Kafka Connect connector configurations"
+language = "en"
+
+[build]
+build-dir = "book"
+
+[output.html]
+no-section-label = true
+additional-css = ["custom.css"]
+site-url = "/confluent-connect-util/"
+git-repository-url = "https://github.com/brbrown25/confluent-connect-util"
+
+[output.html.fold]
+enable = true

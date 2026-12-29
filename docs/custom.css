@@ -1,0 +1,34 @@
+/* Connector options are long words, so let them wrap instead of pushing the description off screen. */
+main table {
+  width: 100%;
+}
+
+main table td {
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+main table td code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+main table td:first-child {
+  min-width: 8rem;
+}
+
+@media (max-width: 700px) {
+  main table {
+    table-layout: fixed;
+  }
+
+  main table th,
+  main table td {
+    overflow-wrap: anywhere;
+    padding: 3px 8px;
+  }
+
+  main table td:first-child {
+    min-width: 0;
+  }
+}
