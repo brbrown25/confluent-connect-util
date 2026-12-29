@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use connect_util::{
     app::ConnectUtilApp,
     error::ConnectUtilError,
@@ -91,6 +91,12 @@ enum Commands {
         /// Filter by connector type (source, sink)
         #[arg(short, long, value_parser = ["source", "sink"])]
         r#type: Option<String>,
+    },
+
+    /// Print a completion script for a shell
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
 
     /// Refresh the built-in connector catalog from the Confluent documentation
@@ -192,6 +198,11 @@ async fn run(cli: Cli) -> Result<(), ConnectUtilError> {
             app.list_plugins(r#type).await?;
         }
 
+        Commands::Completions { shell } => {
+            let mut command = Cli::command();
+            clap_complete::generate(shell, &mut command, "connect-util", &mut std::io::stdout());
+        }
+
         #[cfg(feature = "sync")]
         Commands::Sync {
             catalog_dir,
@@ -207,7 +218,6 @@ async fn run(cli: Cli) -> Result<(), ConnectUtilError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
 
     #[test]
     fn test_cli_parsing_generate_command() {

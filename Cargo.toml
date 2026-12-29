@@ -3,12 +3,29 @@ name = "connect-util"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
+description = "Validate and generate Kafka Connect connector configurations for Confluent Cloud and self-managed workers"
+license = "Apache-2.0"
+repository = "https://github.com/brbrown25/confluent-connect-util"
+readme = "README.md"
+keywords = ["kafka", "kafka-connect", "confluent", "terraform", "linter"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["/src", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+
+# Lets `cargo binstall connect-util` download a release instead of building
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/connect-util-v{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.'cfg(target_os = "windows")']
+pkg-url = "{ repo }/releases/download/v{ version }/connect-util-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [dependencies]
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 clap = { version = "4.0", features = ["derive"] }
+clap_complete = "4.0"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 anyhow = "1.0"
 thiserror = "2.0"
