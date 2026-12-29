@@ -19,6 +19,12 @@ Everything else that is left open becomes a placeholder.
 The result is printed, or written to the file given with `--output`. Replace each `<REPLACE_WITH_...>`
 placeholder, and add the credentials and other options your connector needs.
 
+To see the options of a connector, with their types, defaults and valid values:
+
+```bash
+connect-util describe PostgresSink
+```
+
 ## Generate Without Prompts
 
 Name the connector with `--connector`, and nothing is asked. Use this in scripts:

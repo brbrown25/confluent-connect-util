@@ -93,6 +93,13 @@ enum Commands {
         r#type: Option<String>,
     },
 
+    /// Show the options of a connector, with their types, defaults and valid values
+    Describe {
+        /// Connector class, as shown by `list-plugins`
+        #[arg(value_name = "CLASS")]
+        class: String,
+    },
+
     /// Print a completion script for a shell
     Completions {
         #[arg(value_enum)]
@@ -196,6 +203,11 @@ async fn run(cli: Cli) -> Result<(), ConnectUtilError> {
         Commands::ListPlugins { r#type } => {
             info!("Listing available connector plugins");
             app.list_plugins(r#type).await?;
+        }
+
+        Commands::Describe { class } => {
+            info!("Describing a connector");
+            app.describe(&class).await?;
         }
 
         Commands::Completions { shell } => {
@@ -327,6 +339,13 @@ mod tests {
             }
             _ => panic!("Expected ListPlugins command"),
         }
+    }
+
+    #[test]
+    fn test_cli_parsing_describe_command() {
+        let cli = Cli::try_parse_from(["connect-util", "describe", "PostgresSink"]).unwrap();
+        assert!(matches!(cli.command, Commands::Describe { class } if class == "PostgresSink"));
+        assert!(Cli::try_parse_from(["connect-util", "describe"]).is_err());
     }
 
     #[test]

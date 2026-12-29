@@ -54,6 +54,9 @@ connect-util generate --name orders-sink --connector PostgresSink --topics order
 
 # List the connectors in the catalog
 connect-util list-plugins --type sink
+
+# Show the options of one connector
+connect-util describe PostgresSink
 ```
 
 Add `--platform oss` for self-managed connectors.

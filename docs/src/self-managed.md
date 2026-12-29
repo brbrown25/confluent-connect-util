@@ -6,6 +6,7 @@ Connect REST API instead of Terraform:
 
 ```bash
 connect-util list-plugins --platform oss
+connect-util describe --platform oss io.confluent.connect.jdbc.JdbcSinkConnector
 connect-util generate --platform oss --name my-sink --output my-sink.json
 connect-util validate --platform oss my-sink.json
 ```

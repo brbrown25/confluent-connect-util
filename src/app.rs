@@ -1,3 +1,5 @@
+use crate::connectors::catalog_entry;
+use crate::describe;
 use crate::error::ConnectUtilError;
 use crate::files;
 use crate::kafka_connect;
@@ -1057,6 +1059,25 @@ impl ConnectUtilApp {
         }
 
         Ok(())
+    }
+
+    /// Prints the options of one connector
+    pub async fn describe(&self, class: &str) -> Result<(), ConnectUtilError> {
+        print!("{}", self.render_description(class)?);
+        Ok(())
+    }
+
+    fn render_description(&self, class: &str) -> Result<String, ConnectUtilError> {
+        match catalog_entry(self.platform, class) {
+            Some(entry) => Ok(describe::render(entry)),
+            None => Err(ConnectUtilError::Config(match self.platform {
+                Platform::Cloud => unknown_connector_message(class),
+                Platform::Oss if catalog_entry(Platform::Cloud, class).is_some() => format!(
+                    "Unknown connector: {class}. It is a Confluent Cloud connector; use --platform cloud"
+                ),
+                Platform::Oss => format!("Unknown connector: {class}"),
+            })),
+        }
     }
 
     pub async fn list_plugins(
@@ -2627,6 +2648,30 @@ resource "confluent_connector" "c" {{
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_describe_uses_the_platform() {
+        let jdbc = "io.confluent.connect.jdbc.JdbcSinkConnector";
+        let cloud = ConnectUtilApp::default();
+        let oss = ConnectUtilApp::default().with_platform(Platform::Oss);
+        assert!(cloud
+            .render_description("PostgresSink")
+            .unwrap()
+            .contains("Class: PostgresSink\n"));
+        assert!(oss.render_description(jdbc).unwrap().contains(jdbc));
+
+        let error = |app: &ConnectUtilApp, class| app.render_description(class).unwrap_err();
+        assert!(error(&cloud, jdbc).to_string().contains("--platform oss"));
+        assert!(error(&cloud, "postgres_sink")
+            .to_string()
+            .contains("'PostgresSink'"));
+        assert!(error(&oss, "PostgresSink")
+            .to_string()
+            .contains("--platform cloud"));
+        assert!(error(&oss, "Nope")
+            .to_string()
+            .ends_with("Unknown connector: Nope"));
     }
 
     #[test]
