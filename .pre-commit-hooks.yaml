@@ -1,0 +1,14 @@
+- id: connect-util
+  name: Validate Confluent Cloud connectors
+  description: Checks connector configurations in Terraform files
+  entry: connect-util validate --strict --skip-unrelated
+  language: rust
+  files: \.tf(\.json)?$
+
+- id: connect-util-oss
+  name: Validate self-managed connectors
+  description: Checks connector configurations in Kafka Connect JSON files
+  entry: connect-util validate --strict --skip-unrelated --platform oss
+  language: rust
+  files: \.json$
+  exclude: \.tf\.json$

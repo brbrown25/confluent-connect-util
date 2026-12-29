@@ -1,0 +1,52 @@
+name: Action
+
+# Runs the GitHub Action in this repository with a freshly built binary.
+on:
+  push:
+    branches: [main]
+    paths: ["action.yml", "src/**", "Cargo.*", "tests/action/**", ".github/workflows/action.yml"]
+  pull_request:
+    paths: ["action.yml", "src/**", "Cargo.*", "tests/action/**", ".github/workflows/action.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  action:
+    name: Run the action
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Valid files pass
+        uses: ./
+        with:
+          binary: target/debug/connect-util
+          paths: |
+            tests/action/valid.tf
+            Cargo.toml
+
+      - name: Invalid files fail
+        id: invalid
+        continue-on-error: true
+        uses: ./
+        with:
+          binary: target/debug/connect-util
+          paths: tests/action
+          sarif-file: results.sarif
+
+      - name: Check the results
+        env:
+          OUTCOME: ${{ steps.invalid.outcome }}
+        run: |
+          [[ "$OUTCOME" == failure ]]
+          jq -e '.runs[0].results | length == 1 and .[0].locations[0].physicalLocation.artifactLocation.uri == "tests/action/invalid/main.tf"' results.sarif
