@@ -188,6 +188,39 @@ invalid values, duplicate aliases and undefined predicates. On Confluent Cloud t
 10 transforms, reserved aliases and unsupported transforms such as `RegexRouter`. Custom transform
 classes only give a warning.
 
+#### GitHub Actions
+
+This checks every connector in the repository, and shows problems on the changed lines of a pull request:
+
+```yaml
+permissions:
+  contents: read
+  security-events: write # Only for upload-sarif
+
+steps:
+  - uses: actions/checkout@v7
+  - uses: brbrown25/confluent-connect-util@v0.1.0
+    with:
+      paths: infrastructure
+      sarif-file: connectors.sarif
+  - uses: github/codeql-action/upload-sarif@v4
+    if: always()
+    with:
+      sarif_file: connectors.sarif
+```
+
+Set `platform: oss` for self-managed connectors, and `strict: false` to only report problems.
+
+#### pre-commit
+
+```yaml
+repos:
+  - repo: https://github.com/brbrown25/confluent-connect-util
+    rev: v0.1.0
+    hooks:
+      - id: connect-util # or connect-util-oss for self-managed connectors
+```
+
 #### Self-Managed Kafka Connect
 
 Every command targets Confluent Cloud by default. Add `--platform oss` for connectors that run on your

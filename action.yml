@@ -1,0 +1,93 @@
+name: Validate Kafka connectors
+description: Checks Kafka Connect connector configurations in Terraform or JSON files, without network access to your clusters
+author: brbrown25
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  paths:
+    description: Files and directories to check, one per line
+    default: .
+  platform:
+    description: "`cloud` for Confluent Cloud Terraform, or `oss` for self-managed connector JSON"
+    default: cloud
+  strict:
+    description: Fail if a connector is invalid or could not be checked
+    default: "true"
+  sarif-file:
+    description: Also write the results to this file, for github/codeql-action/upload-sarif
+    default: ""
+  version:
+    description: Release to use, such as `v0.1.0`. By default the tag this action is used with, or else the latest release
+    default: ""
+  binary:
+    description: Use this connect-util binary instead of downloading a release
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Download connect-util
+      if: inputs.binary == ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+      run: |
+        repo=brbrown25/confluent-connect-util
+        if [[ -z "$VERSION" ]]; then
+          if [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION=$ACTION_REF
+          else
+            VERSION=$(gh api "repos/$repo/releases/latest" --jq .tag_name)
+          fi
+        fi
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) target=x86_64-unknown-linux-musl ext=tar.gz ;;
+          Linux-ARM64) target=aarch64-unknown-linux-gnu ext=tar.gz ;;
+          macOS-X64) target=x86_64-apple-darwin ext=tar.gz ;;
+          macOS-ARM64) target=aarch64-apple-darwin ext=tar.gz ;;
+          Windows-X64) target=x86_64-pc-windows-msvc ext=zip ;;
+          Windows-ARM64) target=aarch64-pc-windows-msvc ext=zip ;;
+          *) echo "::error::No connect-util build for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+        esac
+        dir="$RUNNER_TEMP/connect-util"
+        rm -rf "$dir" && mkdir -p "$dir" && cd "$dir"
+        file="connect-util-$VERSION-$target.$ext"
+        gh release download "$VERSION" --repo "$repo" --pattern "$file" --pattern checksums.txt
+        # Checks that the file is what the release workflow uploaded. `*` marks binary mode on Windows.
+        expected=$(awk -v f="$file" '{ sub(/^\*/, "", $2) } $2 == f { print $1 }' checksums.txt)
+        if command -v sha256sum >/dev/null; then
+          actual=$(sha256sum "$file" | cut -d' ' -f1)
+        else
+          actual=$(shasum -a 256 "$file" | cut -d' ' -f1)
+        fi
+        if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+          echo "::error::The checksum of $file does not match checksums.txt"
+          exit 1
+        fi
+        if [[ "$ext" == zip ]]; then 7z x "$file" >/dev/null; else tar xzf "$file"; fi
+
+    - name: Validate connectors
+      shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        PLATFORM: ${{ inputs.platform }}
+        STRICT: ${{ inputs.strict }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+        BINARY: ${{ inputs.binary }}
+      run: |
+        bin=${BINARY:-$RUNNER_TEMP/connect-util/connect-util}
+        args=(validate --platform "$PLATFORM" --skip-unrelated)
+        if [[ "$STRICT" == true ]]; then args+=(--strict); fi
+        paths=()
+        while IFS= read -r path; do
+          if [[ -n "$path" ]]; then paths+=("$path"); fi
+        done <<< "$PATHS"
+        if [[ -n "$SARIF_FILE" ]]; then
+          # The run below decides whether the step fails.
+          "$bin" "${args[@]}" --format sarif -- "${paths[@]}" > "$SARIF_FILE" 2>/dev/null || true
+        fi
+        "$bin" "${args[@]}" -- "${paths[@]}"
