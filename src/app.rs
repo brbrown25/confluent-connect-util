@@ -6,7 +6,7 @@ use crate::types::{
     ConnectorConfig, ConnectorDefinition, ConnectorOptions, ConnectorType, DataFormat, Platform,
     TerraformConfigOptions, TerraformExtras,
 };
-use crate::validation::{is_unresolved, Report};
+use crate::validation::{is_placeholder, is_unresolved, printable, Report};
 use dialoguer::{theme::ColorfulTheme, FuzzySelect, Input, Select};
 use hcl::{expr::TraversalOperator, Body, Expression};
 use std::collections::HashMap;
@@ -348,7 +348,10 @@ impl ConnectUtilApp {
         // Parse the Terraform file to extract all connector configurations
         let parsed = self.parse_terraform(terraform_content)?;
         for (name, reason) in &parsed.skipped {
-            println!("⚠️  Connector '{name}' was not checked: {reason}");
+            println!(
+                "⚠️  Connector '{}' was not checked: {reason}",
+                printable(name)
+            );
         }
 
         let invalid = self.validate_all(&parsed.connectors)?;
@@ -407,6 +410,17 @@ impl ConnectUtilApp {
         let mut report = Report::default();
         let mut all_config = config.config.clone();
         all_config.extend(config.sensitive_config.clone());
+
+        let mut unfinished: Vec<&String> = all_config
+            .iter()
+            .filter(|(_, value)| is_placeholder(value))
+            .map(|(name, _)| name)
+            .collect();
+        unfinished.sort_unstable();
+        for name in unfinished {
+            // Not the value, which can be part of a secret.
+            report.error(format!("'{name}' still has a placeholder to replace"));
+        }
 
         match definition {
             Some(definition) => {
@@ -489,9 +503,7 @@ impl ConnectUtilApp {
         definition: Option<&ConnectorDefinition>,
     ) -> Vec<String> {
         let is_literal = |value: &String| {
-            !value.trim().is_empty()
-                && !is_unresolved(value)
-                && !crate::validation::is_placeholder(value)
+            !value.trim().is_empty() && !is_unresolved(value) && !is_placeholder(value)
         };
         // Terraform marks secrets by where they are; JSON has only the documented type to go by.
         // A secret in config_nonsensitive is already an error.
@@ -1092,7 +1104,7 @@ fn print_report(
         println!("📋 Configuration Summary:");
         println!(
             "  Connector: {}",
-            definition.map_or(&config.connector_class, |d| &d.display_name)
+            printable(definition.map_or(&config.connector_class, |d| &d.display_name))
         );
         println!("  Non-sensitive configs: {} fields", config.config.len());
         println!(
@@ -1102,11 +1114,11 @@ fn print_report(
     } else {
         println!("❌ Configuration validation failed:");
         for error in &report.errors {
-            println!("  {}", error);
+            println!("  {}", printable(error));
         }
     }
     for warning in &report.warnings {
-        println!("  ⚠️  {}", warning);
+        println!("  ⚠️  {}", printable(warning));
     }
 }
 
@@ -2588,7 +2600,7 @@ resource "confluent_connector" "c" {{
                 .errors
             {
                 // Placeholders are for the user to replace.
-                if !error.contains("<REPLACE_WITH_") {
+                if !error.contains("still has a placeholder") {
                     problems.push(format!("{}: {error}", connector.name));
                 }
             }
@@ -2778,6 +2790,38 @@ resource "confluent_connector" "{name}" {{
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
         app.generate(options(true)).await.unwrap();
         assert_ne!(std::fs::read_to_string(&path).unwrap(), "mine");
+    }
+
+    #[tokio::test]
+    async fn test_placeholders_are_reported_once_in_order_and_without_the_value() {
+        let content = connector(
+            "a",
+            r#"{
+    "connector.class"    = "S3Source"
+    "name"               = "<REPLACE_WITH_NAME>"
+    "input.data.format"  = "<REPLACE_WITH_INPUT_DATA_FORMAT>"
+    "tasks.max"          = "1"
+  }"#,
+        )
+        .replace(
+            "= {}",
+            r#"= { "kafka.api.secret" = "HUNTER2<REPLACE_WITH_X>" }"#,
+        );
+        let app = strict(Platform::Cloud).await;
+        let config = &app.parse_terraform(&content).unwrap().connectors[0].config;
+        let definition = ConnectorDefinition::get_connector_by_name("S3Source");
+        let report = app.check_config(config, definition.as_ref(), false);
+        assert_eq!(
+            report.errors[..3],
+            [
+                "'input.data.format' still has a placeholder to replace",
+                "'kafka.api.secret' still has a placeholder to replace",
+                "'name' still has a placeholder to replace",
+            ]
+        );
+        let text = format!("{report:?}");
+        assert!(!text.contains("HUNTER2"));
+        assert!(!text.contains("Invalid value"), "{text}");
     }
 
     #[tokio::test]

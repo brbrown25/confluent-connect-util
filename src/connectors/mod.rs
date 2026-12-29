@@ -159,7 +159,10 @@ impl ConnectorDefinition {
     pub fn value_errors(&self, config: &HashMap<String, String>) -> Vec<String> {
         let mut errors = Vec::new();
         for field in self.required_configs.iter().chain(&self.optional_configs) {
-            let Some(value) = config.get(&field.name).filter(|v| !is_unresolved(v)) else {
+            let Some(value) = config
+                .get(&field.name)
+                .filter(|v| !is_unresolved(v) && !is_placeholder(v))
+            else {
                 continue;
             };
             if let Some(valid_values) = &field.valid_values {

@@ -3,6 +3,7 @@ use connect_util::{
     app::ConnectUtilApp,
     error::ConnectUtilError,
     types::{ConnectorOptions, DataFormat, Platform},
+    validation::printable,
 };
 use std::process::ExitCode;
 use tracing::{info, level_filters::LevelFilter};
@@ -118,7 +119,9 @@ async fn main() -> ExitCode {
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Error: {error}");
+            // Errors can quote the configuration file. Some have several lines.
+            let lines: Vec<String> = error.to_string().lines().map(printable).collect();
+            eprintln!("Error: {}", lines.join("\n"));
             ExitCode::FAILURE
         }
     }
