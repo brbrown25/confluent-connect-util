@@ -21,29 +21,54 @@ A command-line tool that validates and generates Kafka Connect connector configu
 
 ## Installation
 
-### From Releases
+### With a Package Manager
 
-Only pre-releases are available so far, and the latest one is older than this README. It does not have
-`--platform`, `--strict` or the SMT checks. To use those, [build from source](#from-source).
+These work from version 0.1.0:
+
+```bash
+# Windows, with Scoop
+scoop install https://github.com/brbrown25/confluent-connect-util/releases/latest/download/connect-util.json
+
+# Any platform with cargo-binstall; downloads a release instead of building
+cargo binstall --git https://github.com/brbrown25/confluent-connect-util connect-util
+
+# Container image, for amd64 and arm64
+docker run --rm -v "$PWD:/work" ghcr.io/brbrown25/connect-util validate .
+```
+
+### From Releases
 
 Set the version and your platform, then download from the
 [Releases](https://github.com/brbrown25/confluent-connect-util/releases) page:
 
 ```bash
-VERSION=v0.1.0-alpha.2
-# Linux: x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl or aarch64-unknown-linux-gnu
+VERSION=v0.1.0
+# Linux: x86_64-unknown-linux-musl or aarch64-unknown-linux-musl (static, work on any distribution)
 # macOS: x86_64-apple-darwin (Intel) or aarch64-apple-darwin (Apple Silicon)
-TARGET=x86_64-unknown-linux-gnu
+TARGET=x86_64-unknown-linux-musl
 
 curl -fLO "https://github.com/brbrown25/confluent-connect-util/releases/download/${VERSION}/connect-util-${VERSION}-${TARGET}.tar.gz"
 tar -xzf "connect-util-${VERSION}-${TARGET}.tar.gz"
 sudo mv connect-util /usr/local/bin/
 ```
 
-SHA-256 checksums are in `checksums.txt` on the same page.
+SHA-256 checksums are in `checksums.txt` on the same page. With the GitHub CLI, you can also check that a file
+was built by this repository:
+
+```bash
+gh attestation verify "connect-util-${VERSION}-${TARGET}.tar.gz" --repo brbrown25/confluent-connect-util
+```
 
 On Windows, download the `.zip` for `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`, extract it, and
 add the folder with `connect-util.exe` to your `PATH`.
+
+### Shell Completions
+
+`connect-util completions <shell>` prints a completion script for bash, zsh, fish, PowerShell or elvish:
+
+```bash
+connect-util completions zsh > "${fpath[1]}/_connect-util"
+```
 
 ### From Source
 
@@ -538,6 +563,14 @@ The version follows from the commit messages, which use
 (`feat!:`) raise the minor version, and `fix:` raises the patch version.
 
 It needs **Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**.
+
+Each release also gets a Scoop manifest, a Homebrew formula and a container image. Two more steps are off
+until they are set up:
+
+- **Homebrew:** Create a tap repository, such as `brbrown25/homebrew-tap`. Set the repository variable
+  `HOMEBREW_TAP` to its name, and the secret `HOMEBREW_TAP_TOKEN` to a token that can write to it.
+- **crates.io:** Publish the first version by hand with `cargo publish`. Add `release-please.yml` of this
+  repository as a trusted publisher on crates.io, then set the repository variable `PUBLISH_CRATE` to `true`.
 
 To try a build before a release, push an alpha tag. This creates a pre-release:
 
