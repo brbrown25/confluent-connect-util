@@ -98,8 +98,9 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
 
+      # Default features only. The `sync` feature is for maintainers and may need a newer Rust.
       - name: Check that it builds
-        run: cargo check --locked --all-features
+        run: cargo check --locked
 
   coverage:
     name: Test Coverage
