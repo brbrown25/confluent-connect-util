@@ -140,7 +140,8 @@ error instead, for example in CI:
 connect-util validate --config-file connector.tf --strict
 ```
 
-Terraform references such as `var.topic` count as set, but their values cannot be checked.
+Terraform references such as `var.topic` count as set, but their values cannot be checked. Lists
+written as `join(",", ["topic1", "topic2"])` are read and checked.
 
 SMT checks cover missing or misspelled types, missing `$Key`/`$Value` suffixes, required properties,
 invalid values, duplicate aliases and undefined predicates. On Confluent Cloud they also cover the limit of
