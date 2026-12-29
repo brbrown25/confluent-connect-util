@@ -89,9 +89,11 @@ impl TerraformGenerator {
                 .map(|t| Expression::String(t.clone()))
                 .collect();
             let join_expr = Expression::FuncCall(Box::new(hcl::FuncCall {
-                name: Identifier::new("join").map_err(|e| {
-                    ConnectUtilError::Terraform(format!("Invalid function name 'join': {}", e))
-                })?,
+                name: Identifier::new("join")
+                    .map_err(|e| {
+                        ConnectUtilError::Terraform(format!("Invalid function name 'join': {}", e))
+                    })?
+                    .into(),
                 args: vec![
                     Expression::String(",".to_string()),
                     Expression::Array(topic_values),
