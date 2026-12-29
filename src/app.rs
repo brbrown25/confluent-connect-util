@@ -463,7 +463,8 @@ impl ConnectUtilApp {
             Expression::FuncCall(func) => {
                 // Handle function calls like join(",", [...])
                 // FuncCall is a Box, so we need to dereference it
-                let func_name = func.name.as_str();
+                // The full name, so that `provider::x::join` is not taken for the built-in `join`
+                let func_name = func.name.to_string();
                 if func_name == "join" {
                     if let [Expression::String(separator), Expression::Array(arr)] =
                         func.args.as_slice()
@@ -908,6 +909,25 @@ mod tests {
             config.sensitive_config.get("connection.password"),
             Some(&"secret_password".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_only_the_built_in_join_is_evaluated() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let terraform_content = r#"
+        resource "confluent_connector" "test" {
+          config_nonsensitive = {
+            "connector.class" = "PostgresSink"
+            "topics"          = join(",", ["a", "b"])
+            "db.name"         = provider::custom::join(",", ["a", "b"])
+          }
+        }
+        "#;
+
+        let configs = app.parse_terraform_configs(terraform_content).unwrap();
+        let get = |key: &str| configs[0].config.get(key).map(String::as_str);
+        assert_eq!(get("topics"), Some("a,b"));
+        assert_eq!(get("db.name"), Some("${provider::custom::join(...)}"));
     }
 
     #[tokio::test]
