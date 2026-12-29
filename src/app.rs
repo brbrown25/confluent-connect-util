@@ -2650,6 +2650,14 @@ resource "confluent_connector" "c" {{
         );
     }
 
+    #[tokio::test]
+    async fn test_describe_prints_known_connectors_only() {
+        let app = ConnectUtilApp::default();
+        assert!(app.describe("PostgresSink").await.is_ok());
+        let error = app.describe("Nope").await.unwrap_err();
+        assert!(error.to_string().ends_with("Unknown connector: Nope"));
+    }
+
     #[test]
     fn test_describe_uses_the_platform() {
         let jdbc = "io.confluent.connect.jdbc.JdbcSinkConnector";
