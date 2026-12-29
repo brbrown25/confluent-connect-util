@@ -47,7 +47,7 @@ enum Commands {
     /// List available connector plugins
     ListPlugins {
         /// Filter by connector type (source, sink)
-        #[arg(short, long)]
+        #[arg(short, long, value_parser = ["source", "sink"])]
         r#type: Option<String>,
     },
 
@@ -190,6 +190,12 @@ mod tests {
             }
             _ => panic!("Expected ListPlugins command"),
         }
+    }
+
+    #[test]
+    fn test_cli_list_plugins_rejects_invalid_type() {
+        let result = Cli::try_parse_from(["connect-util", "list-plugins", "--type", "bogus"]);
+        assert!(result.is_err());
     }
 
     #[test]
