@@ -8,11 +8,68 @@ use crate::types::{
 };
 use crate::validation::{is_unresolved, Report};
 use dialoguer::{theme::ColorfulTheme, FuzzySelect, Input, Select};
-use hcl::{Body, Expression};
+use hcl::{expr::TraversalOperator, Body, Expression};
 use std::collections::HashMap;
 use std::path::Path;
 
-type TerraformParseResults = Result<Vec<ConnectorConfig>, ConnectUtilError>;
+/// How many `merge` calls and locals to follow before giving up.
+const MAX_EXPRESSION_DEPTH: usize = 16;
+
+/// Connectors found in a Terraform file.
+#[derive(Debug, Default)]
+struct ParsedTerraform {
+    connectors: Vec<ParsedConnector>,
+    /// Name of each connector that could not be read, and why.
+    skipped: Vec<(String, &'static str)>,
+}
+
+impl ParsedTerraform {
+    fn skip(&mut self, name: String, reason: &'static str) {
+        self.skipped.push((name, reason));
+    }
+}
+
+#[derive(Debug)]
+struct ParsedConnector {
+    config: ConnectorConfig,
+    /// Some settings are only known to Terraform, so absent ones cannot be reported as missing.
+    partial: bool,
+}
+
+/// The settings of a map expression.
+#[derive(Debug, Default)]
+struct ConfigMap {
+    values: HashMap<String, String>,
+    partial: bool,
+}
+
+/// The values defined in `locals` blocks.
+fn locals(body: &Body) -> HashMap<String, &Expression> {
+    body.blocks()
+        .filter(|block| block.identifier() == "locals")
+        .flat_map(|block| block.body().attributes())
+        .map(|attr| (attr.key().to_string(), attr.expr()))
+        .collect()
+}
+
+/// Parses HCL. The error leaves out the source line, which can contain a secret.
+fn parse_hcl(content: &str) -> Result<Body, ConnectUtilError> {
+    hcl::from_str(content).map_err(|error| {
+        let detail = match &error {
+            hcl::Error::Parse(error) => {
+                let location = error.location();
+                format!(
+                    "line {}, column {}: {}",
+                    location.line(),
+                    location.column(),
+                    error.message()
+                )
+            }
+            error => error.to_string(),
+        };
+        ConnectUtilError::Config(format!("Failed to parse Terraform file: {detail}"))
+    })
+}
 
 /// Main application struct for the Connect Utility
 #[derive(Debug, Default)]
@@ -80,8 +137,9 @@ impl ConnectUtilApp {
         &mut self,
         options: ConnectorOptions,
     ) -> Result<(), ConnectUtilError> {
-        println!("🚀 Welcome to the Kafka Connect Terraform Generator!");
-        println!();
+        // Only the configuration goes to stdout, so that it can be redirected to a file.
+        eprintln!("🚀 Welcome to the Kafka Connect Terraform Generator!");
+        eprintln!();
 
         // Step 1: Get connector name
         let connector_name = if let Some(name) = options.name {
@@ -162,8 +220,8 @@ impl ConnectUtilApp {
             std::fs::write(&output_path, &output)?;
             println!("✅ {} configuration written to: {}", kind, output_path);
         } else {
-            println!("📄 Generated {} Configuration:", kind);
-            println!("{}", output);
+            eprintln!("📄 Generated {} Configuration:", kind);
+            print!("{}", output);
         }
 
         Ok(())
@@ -199,8 +257,14 @@ impl ConnectUtilApp {
 
     /// Validates self-managed connector JSON and returns the number of invalid connectors
     fn validate_json(&self, content: &str) -> Result<usize, ConnectUtilError> {
-        let configs = kafka_connect::parse(content)?;
-        self.validate_all(&configs)
+        let connectors: Vec<ParsedConnector> = kafka_connect::parse(content)?
+            .into_iter()
+            .map(|config| ParsedConnector {
+                config,
+                partial: false,
+            })
+            .collect();
+        self.validate_all(&connectors)
     }
 
     /// Validates Terraform and returns the number of invalid connectors
@@ -220,19 +284,28 @@ impl ConnectUtilApp {
         }
 
         // Parse the Terraform file to extract all connector configurations
-        let connector_configs = self.parse_terraform_configs(terraform_content)?;
+        let parsed = self.parse_terraform(terraform_content)?;
+        for (name, reason) in &parsed.skipped {
+            println!("⚠️  Connector '{name}' was not checked: {reason}");
+        }
 
-        let invalid = self.validate_all(&connector_configs)?;
+        let invalid = self.validate_all(&parsed.connectors)?;
 
         // Validate environment-specific Terraform structure
         self.validate_terraform_structure(terraform_content)?;
 
+        if self.strict && !parsed.skipped.is_empty() {
+            return Err(ConnectUtilError::Validation(format!(
+                "{} connector(s) could not be checked",
+                parsed.skipped.len()
+            )));
+        }
         Ok(invalid)
     }
 
     /// Validates and reports on each connector, and returns how many are invalid
-    fn validate_all(&self, configs: &[ConnectorConfig]) -> Result<usize, ConnectUtilError> {
-        if configs.is_empty() {
+    fn validate_all(&self, connectors: &[ParsedConnector]) -> Result<usize, ConnectUtilError> {
+        if connectors.is_empty() {
             return Err(ConnectUtilError::Config(
                 "No connector configurations found in the file.".to_string(),
             ));
@@ -240,15 +313,15 @@ impl ConnectUtilApp {
 
         println!(
             "🔍 Found {} connector configuration(s) to validate",
-            configs.len()
+            connectors.len()
         );
 
         let mut invalid = 0;
-        for (index, config) in configs.iter().enumerate() {
+        for (index, ParsedConnector { config, partial }) in connectors.iter().enumerate() {
             println!(
                 "\n--- Validating Connector {} of {} ---",
                 index + 1,
-                configs.len()
+                connectors.len()
             );
 
             let definition =
@@ -259,7 +332,7 @@ impl ConnectUtilApp {
                 )));
             }
 
-            let report = self.check_config(config, definition.as_ref());
+            let report = self.check_config(config, definition.as_ref(), *partial);
             print_report(config, definition.as_ref(), &report);
             if !report.is_valid() {
                 invalid += 1;
@@ -273,6 +346,7 @@ impl ConnectUtilApp {
         &self,
         config: &ConnectorConfig,
         definition: Option<&ConnectorDefinition>,
+        partial: bool,
     ) -> Report {
         let mut report = Report::default();
         let mut all_config = config.config.clone();
@@ -280,7 +354,13 @@ impl ConnectUtilApp {
 
         match definition {
             Some(definition) => {
-                report.errors.extend(definition.option_errors(&all_config));
+                if !partial {
+                    report.errors.extend(definition.missing_errors(&all_config));
+                }
+                report.errors.extend(definition.value_errors(&all_config));
+                report
+                    .warnings
+                    .extend(definition.unknown_option_warnings(&all_config));
             }
             // Self-managed workers can run any plugin, so this is not an error by itself.
             None if ConnectorDefinition::get_connector_by_name(&config.connector_class)
@@ -317,6 +397,13 @@ impl ConnectUtilApp {
             }
         }
 
+        if partial {
+            report.warning(
+                "Part of config_nonsensitive is only known to Terraform, so missing options and transforms were not checked",
+            );
+            return report;
+        }
+
         smt::validate(
             &all_config,
             &SmtContext {
@@ -331,112 +418,106 @@ impl ConnectUtilApp {
 
     /// Parses Terraform content and extracts all connector configurations
     /// Uses hcl-rs to properly parse HCL structure
-    fn parse_terraform_configs(&self, terraform_content: &str) -> TerraformParseResults {
-        let mut connector_configs = Vec::new();
-
+    fn parse_terraform(
+        &self,
+        terraform_content: &str,
+    ) -> Result<ParsedTerraform, ConnectUtilError> {
         // Parse the HCL content
-        let body: Body = match hcl::from_str(terraform_content) {
-            Ok(body) => body,
-            Err(e) => {
-                return Err(ConnectUtilError::Config(format!(
-                    "Failed to parse Terraform file: {}",
-                    e
-                )));
-            }
-        };
+        let body: Body = parse_hcl(terraform_content)?;
 
-        // Find all resource blocks with type "confluent_connector"
+        let locals = locals(&body);
+        let mut parsed = ParsedTerraform::default();
         for block in body.blocks() {
-            if block.identifier() == "resource" {
-                let labels = block.labels();
-                if labels.len() >= 2 && labels[0].as_str() == "confluent_connector" {
-                    // Found a confluent_connector resource
-                    let connector_name = if labels.len() >= 2 {
-                        labels[1].as_str().to_string()
-                    } else {
-                        String::new()
-                    };
-                    let mut connector_class = String::new();
-                    let mut config_nonsensitive = HashMap::new();
-                    let mut config_sensitive = HashMap::new();
-
-                    // Extract attributes from the block body
-                    self.extract_config_from_block(
-                        block.body(),
-                        &mut connector_class,
-                        &mut config_nonsensitive,
-                        &mut config_sensitive,
-                    );
-
-                    // If we found a connector class, add it to our list
-                    if !connector_class.is_empty() {
-                        connector_configs.push(ConnectorConfig {
-                            name: connector_name,
-                            connector_class,
-                            config: config_nonsensitive,
-                            sensitive_config: config_sensitive,
-                        });
-                    }
+            let labels = block.labels();
+            let is_module = block.identifier() == "module";
+            let name = match (block.identifier(), labels) {
+                ("resource", [kind, name, ..]) if kind.as_str() == "confluent_connector" => name,
+                // Legacy module blocks take the same two maps
+                ("module", [name, ..]) => name,
+                _ => continue,
+            };
+            let name = name.as_str().to_string();
+            let attribute = |key: &str| block.body().attributes().find(|attr| attr.key() == key);
+            let Some(nonsensitive) = attribute("config_nonsensitive") else {
+                // Other modules have nothing to do with connectors. A connector resource without
+                // the attribute is reported by the structure check.
+                if !is_module {
+                    parsed.skip(name, "it has no config_nonsensitive");
                 }
-            } else if block.identifier() == "module" {
-                // Handle legacy module blocks - extract config from module body
-                let labels = block.labels();
-                let connector_name = if !labels.is_empty() {
-                    labels[0].as_str().to_string()
-                } else {
-                    String::new()
-                };
-                let mut connector_class = String::new();
-                let mut config_nonsensitive = HashMap::new();
-                let mut config_sensitive = HashMap::new();
+                continue;
+            };
 
-                self.extract_config_from_block(
-                    block.body(),
-                    &mut connector_class,
-                    &mut config_nonsensitive,
-                    &mut config_sensitive,
-                );
-
-                if !connector_class.is_empty() {
-                    connector_configs.push(ConnectorConfig {
-                        name: connector_name,
-                        connector_class,
-                        config: config_nonsensitive,
-                        sensitive_config: config_sensitive,
-                    });
-                }
+            let config = self.extract_map(nonsensitive.expr(), &locals, 0);
+            let sensitive_config = attribute("config_sensitive")
+                .map(|attr| self.extract_map(attr.expr(), &locals, 0).values)
+                .unwrap_or_default();
+            match config.values.get("connector.class") {
+                Some(class) if !is_unresolved(class) => parsed.connectors.push(ParsedConnector {
+                    config: ConnectorConfig {
+                        name,
+                        connector_class: class.clone(),
+                        config: config.values,
+                        sensitive_config,
+                    },
+                    partial: config.partial,
+                }),
+                Some(_) => parsed.skip(name, "connector.class is not a literal value"),
+                None if config.partial => parsed.skip(
+                    name,
+                    "config_nonsensitive is not a literal map, so connector.class is unknown",
+                ),
+                None => parsed.skip(name, "connector.class is missing"),
             }
         }
 
-        Ok(connector_configs)
+        Ok(parsed)
     }
 
-    fn extract_config_from_block(
+    /// Reads the settings of a map expression. Follows `merge(...)` and references to `locals` in
+    /// the same file; anything else is only known to Terraform and makes the result partial.
+    fn extract_map(
         &self,
-        body: &Body,
-        connector_class: &mut String,
-        config_nonsensitive: &mut HashMap<String, String>,
-        config_sensitive: &mut HashMap<String, String>,
-    ) {
-        // Extract config_nonsensitive from body attributes
-        for attr in body.attributes() {
-            let key = attr.key();
-            if key == "config_nonsensitive" {
-                if let Some(map) = self.extract_map_from_expression(attr.expr()) {
-                    for (key, value) in map {
-                        if key == "connector.class" && !is_unresolved(&value) {
-                            *connector_class = value.clone();
-                        }
-                        config_nonsensitive.insert(key, value);
-                    }
+        expr: &Expression,
+        locals: &HashMap<String, &Expression>,
+        depth: usize,
+    ) -> ConfigMap {
+        let unknown = ConfigMap {
+            partial: true,
+            ..ConfigMap::default()
+        };
+        // Locals can refer to each other in a circle.
+        if depth > MAX_EXPRESSION_DEPTH {
+            return unknown;
+        }
+        match expr {
+            Expression::Object(_) => ConfigMap {
+                values: self.extract_map_from_expression(expr).unwrap_or_default(),
+                partial: false,
+            },
+            Expression::Parenthesis(inner) => self.extract_map(inner, locals, depth + 1),
+            Expression::FuncCall(call)
+                if call.name.to_string() == "merge" && !call.expand_final =>
+            {
+                let mut merged = ConfigMap::default();
+                for arg in &call.args {
+                    let map = self.extract_map(arg, locals, depth + 1);
+                    merged.values.extend(map.values);
+                    merged.partial |= map.partial;
                 }
-            } else if key == "config_sensitive" {
-                if let Some(map) = self.extract_map_from_expression(attr.expr()) {
-                    for (key, value) in map {
-                        config_sensitive.insert(key, value);
-                    }
-                }
+                merged
             }
+            Expression::Traversal(traversal) => {
+                let local = match (&traversal.expr, traversal.operators.as_slice()) {
+                    (Expression::Variable(root), [TraversalOperator::GetAttr(name)])
+                        if root.as_str() == "local" =>
+                    {
+                        locals.get(name.as_str())
+                    }
+                    _ => None,
+                };
+                local.map_or(unknown, |expr| self.extract_map(expr, locals, depth + 1))
+            }
+            _ => unknown,
         }
     }
 
@@ -508,15 +589,7 @@ impl ConnectUtilApp {
         println!("🔍 Validating Terraform structure...");
 
         // Parse the HCL content to validate structure properly
-        let body: Body = match hcl::from_str(terraform_content) {
-            Ok(body) => body,
-            Err(e) => {
-                return Err(ConnectUtilError::Config(format!(
-                    "Failed to parse Terraform file: {}",
-                    e
-                )));
-            }
-        };
+        let body: Body = parse_hcl(terraform_content)?;
 
         // Validate each confluent_connector resource block and module block individually
         let mut connector_count = 0;
@@ -575,21 +648,6 @@ impl ConnectUtilApp {
         body: &Body,
         resource_name: &str,
     ) -> Result<(), ConnectUtilError> {
-        // Check for status field
-        let mut has_status = false;
-        for attr in body.attributes() {
-            if attr.key() == "status" {
-                has_status = true;
-                break;
-            }
-        }
-        if !has_status {
-            return Err(ConnectUtilError::Config(format!(
-                "❌ Resource '{}' missing 'status' field",
-                resource_name
-            )));
-        }
-
         // Check for environment block with correct structure
         let mut has_environment = false;
         let mut environment_has_id = false;
@@ -626,7 +684,7 @@ impl ConnectUtilApp {
             )));
         }
 
-        // Check for kafka_cluster block with correct structure
+        // The provider does not require kafka_cluster or status
         let mut has_kafka_cluster = false;
         let mut kafka_cluster_has_id = false;
         for block in body.blocks() {
@@ -643,13 +701,7 @@ impl ConnectUtilApp {
             }
         }
 
-        if !has_kafka_cluster {
-            return Err(ConnectUtilError::Config(format!(
-                "❌ Resource '{}' missing 'kafka_cluster {{ id = ... }}' block",
-                resource_name
-            )));
-        }
-        if !kafka_cluster_has_id {
+        if has_kafka_cluster && !kafka_cluster_has_id {
             return Err(ConnectUtilError::Config(format!(
                 "❌ Resource '{}' kafka_cluster block must have 'id' attribute",
                 resource_name
@@ -870,6 +922,17 @@ fn unknown_connector_message(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ConnectUtilApp {
+        fn parse_terraform_configs(
+            &self,
+            content: &str,
+        ) -> Result<Vec<ConnectorConfig>, ConnectUtilError> {
+            let parsed = self.parse_terraform(content)?;
+            Ok(parsed.connectors.into_iter().map(|c| c.config).collect())
+        }
+    }
+
     use hcl::Object;
 
     #[tokio::test]
@@ -1300,7 +1363,7 @@ module "test_module" {
     }
 
     #[tokio::test]
-    async fn test_validate_resource_block_missing_status() {
+    async fn test_validate_resource_block_without_status() {
         let app = ConnectUtilApp::new().await.unwrap();
         let terraform = r#"
 resource "confluent_connector" "test" {
@@ -1327,11 +1390,7 @@ resource "confluent_connector" "test" {
             .unwrap();
 
         let result = app.validate_resource_block(resource_block.body(), "test");
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("missing 'status' field"));
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
@@ -1404,7 +1463,7 @@ resource "confluent_connector" "test" {
     }
 
     #[tokio::test]
-    async fn test_validate_resource_block_missing_kafka_cluster() {
+    async fn test_validate_resource_block_without_kafka_cluster() {
         let app = ConnectUtilApp::new().await.unwrap();
         let terraform = r#"
 resource "confluent_connector" "test" {
@@ -1429,11 +1488,7 @@ resource "confluent_connector" "test" {
             .unwrap();
 
         let result = app.validate_resource_block(resource_block.body(), "test");
-        assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("missing 'kafka_cluster"));
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]
@@ -2254,7 +2309,10 @@ resource "confluent_connector" "c" {{
                 .unwrap();
             let configs = app.parse_terraform_configs(&terraform).unwrap();
             assert_eq!(configs.len(), 1);
-            for error in app.check_config(&configs[0], Some(&connector)).errors {
+            for error in app
+                .check_config(&configs[0], Some(&connector), false)
+                .errors
+            {
                 // Placeholders are for the user to replace.
                 if !error.contains("<REPLACE_WITH_") {
                     problems.push(format!("{}: {error}", connector.name));
@@ -2312,6 +2370,124 @@ resource "confluent_connector" "c" {
         assert!(error.to_string().contains("No connector configurations"));
     }
 
+    fn connector(name: &str, config: &str) -> String {
+        format!(
+            r#"
+resource "confluent_connector" "{name}" {{
+  environment {{
+    id = var.environment_id
+  }}
+  config_sensitive    = {{}}
+  config_nonsensitive = {config}
+}}
+"#
+        )
+    }
+
+    const DATAGEN: &str = r#"{
+    "connector.class"    = "DatagenSource"
+    "name"               = "a"
+    "kafka.topic"        = "a"
+    "output.data.format" = "AVRO"
+    "quickstart"         = "ORDERS"
+    "tasks.max"          = "1"
+  }"#;
+
+    #[tokio::test]
+    async fn test_strict_fails_when_a_connector_is_skipped() {
+        let good = connector("good", DATAGEN);
+        let result = validate(strict(Platform::Cloud).await, &good).await;
+        assert!(result.is_ok(), "{result:?}");
+
+        for unreadable in [
+            "var.config",
+            "merge(var.a, var.b)",
+            r#"{ "connector.class" = var.class }"#,
+            r#"{ "name" = "a" }"#,
+        ] {
+            let content = good.clone() + &connector("hidden", unreadable);
+            let app = ConnectUtilApp::new().await.unwrap();
+            let skipped = app.parse_terraform(&content).unwrap().skipped;
+            assert_eq!(skipped.len(), 1, "{unreadable}");
+            assert_eq!(skipped[0].0, "hidden");
+
+            assert!(validate(app, &content).await.is_ok(), "{unreadable}");
+            let error = validate(strict(Platform::Cloud).await, &content)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("could not be checked"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_modules_without_connector_settings_are_not_reported() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let content = "module \"network\" {\n  source = \"./network\"\n}\n";
+        let parsed = app.parse_terraform(content).unwrap();
+        assert!(parsed.skipped.is_empty() && parsed.connectors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_merge_and_locals_are_followed() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let locals = format!("locals {{\n  base = {DATAGEN}\n  loop = local.loop\n}}\n");
+        let merged = r#"merge(local.base, (merge({ "auto.restart.on.user.error" = "NOPE" }, { "name" = "b" })))"#;
+        let content = locals.clone() + &connector("c", merged);
+
+        let parsed = app.parse_terraform(&content).unwrap();
+        assert!(!parsed.connectors[0].partial);
+        let config = &parsed.connectors[0].config.config;
+        assert_eq!(config["name"], "b", "later arguments win");
+        assert_eq!(config["kafka.topic"], "a");
+        assert!(validate(strict(Platform::Cloud).await, &content)
+            .await
+            .is_err());
+
+        let circular = locals + &connector("c", "local.loop");
+        assert_eq!(app.parse_terraform(&circular).unwrap().skipped.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_partly_known_settings_are_checked_without_reporting_missing_ones() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        let check = |config: &str| {
+            let parsed = app.parse_terraform(&connector("c", config)).unwrap();
+            assert!(parsed.connectors[0].partial);
+            let config = &parsed.connectors[0].config;
+            let definition = ConnectorDefinition::get_connector_by_name(&config.connector_class);
+            app.check_config(config, definition.as_ref(), true)
+        };
+
+        let report = check(r#"merge(var.common, { "connector.class" = "PostgresSink" })"#);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.warnings.len(), 1);
+
+        let report = check(
+            r#"merge(var.common, { "connector.class" = "PostgresSink", "pk.mode" = "NOPE" })"#,
+        );
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+    }
+
+    #[tokio::test]
+    async fn test_parse_errors_do_not_show_the_source() {
+        let app = ConnectUtilApp::new().await.unwrap();
+        for line in [
+            r#""kafka.api.secret" "HUNTER2""#,
+            r#""kafka.api.secret" = "HUNTER2" oops"#,
+            r#""kafka.api.secret" = "HUNTER2\/""#,
+            r#""kafka.api.secret" = "HUNTER2"#,
+        ] {
+            let content = format!(
+                "resource \"confluent_connector\" \"c\" {{\n  config_sensitive = {{\n    {line}\n  }}\n}}\n"
+            );
+            let error = app.parse_terraform(&content).unwrap_err();
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains("HUNTER2"), "{text}");
+                assert!(text.contains("line "), "{text}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_config_block_that_is_not_a_map_is_ignored() {
         let app = ConnectUtilApp::new().await.unwrap();
@@ -2330,9 +2506,10 @@ resource "confluent_connector" "c" {
 
         let configs =
             kafka_connect::parse(&format!(r#"{{"connector.class": "{class}"}}"#)).unwrap();
-        let report = strict(Platform::Oss)
-            .await
-            .check_config(&configs[0], Some(&definition));
+        let report =
+            strict(Platform::Oss)
+                .await
+                .check_config(&configs[0], Some(&definition), false);
         let missing_name = "Missing required configuration: name";
         assert_eq!(
             report.errors.iter().filter(|e| *e == missing_name).count(),

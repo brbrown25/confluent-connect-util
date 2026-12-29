@@ -136,6 +136,13 @@ impl ConnectorDefinition {
 
     /// Missing required options and invalid values.
     pub fn option_errors(&self, config: &HashMap<String, String>) -> Vec<String> {
+        let mut errors = self.missing_errors(config);
+        errors.extend(self.value_errors(config));
+        errors
+    }
+
+    /// Required options that are not set.
+    pub fn missing_errors(&self, config: &HashMap<String, String>) -> Vec<String> {
         let mut errors = Vec::new();
         for field in &self.required_configs {
             // Sinks take either a topic list or a pattern.
@@ -145,6 +152,12 @@ impl ConnectorDefinition {
                 errors.push(format!("Missing required configuration: {}", field.name));
             }
         }
+        errors
+    }
+
+    /// Options set to a value that the connector does not accept.
+    pub fn value_errors(&self, config: &HashMap<String, String>) -> Vec<String> {
+        let mut errors = Vec::new();
         for field in self.required_configs.iter().chain(&self.optional_configs) {
             let (Some(value), Some(valid_values)) = (config.get(&field.name), &field.valid_values)
             else {
@@ -158,6 +171,38 @@ impl ConnectorDefinition {
             }
         }
         errors
+    }
+
+    /// Options that the connector does not document, usually because of a typo. These are warnings,
+    /// since the documentation can be incomplete.
+    pub fn unknown_option_warnings(&self, config: &HashMap<String, String>) -> Vec<String> {
+        let known: Vec<&str> = self
+            .required_configs
+            .iter()
+            .chain(&self.optional_configs)
+            .map(|field| field.name.as_str())
+            .chain(FRAMEWORK_OPTIONS.iter().copied())
+            .collect();
+        let mut unknown: Vec<&str> = config
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !known.contains(name))
+            .filter(|name| !FRAMEWORK_PREFIXES.iter().any(|p| name.starts_with(p)))
+            .collect();
+        unknown.sort_unstable();
+        unknown
+            .into_iter()
+            .map(|name| {
+                let hint = known
+                    .iter()
+                    .map(|known| (edit_distance(name, known), known))
+                    .filter(|(distance, _)| *distance <= (name.len() / 4).min(MAX_TYPOS))
+                    .min()
+                    .map(|(_, known)| format!("; did you mean '{known}'?"))
+                    .unwrap_or_default();
+                format!("'{name}' is not a documented option of {}{hint}", self.name)
+            })
+            .collect()
     }
 
     /// Sensitive options that were put in the non-sensitive block. Empty strings are allowed.
@@ -177,6 +222,62 @@ impl ConnectorDefinition {
             })
             .collect()
     }
+}
+
+/// Options that the Connect framework or Confluent Cloud accepts on any connector.
+const FRAMEWORK_OPTIONS: &[&str] = &[
+    "config.action.reload",
+    "connector.class",
+    "exactly.once.support",
+    "header.converter",
+    "kafka.deployment.type",
+    "kafka.endpoint",
+    "kafka.region",
+    "key.converter",
+    "name",
+    "offsets.storage.topic",
+    "predicates",
+    "tasks.max",
+    "tasks.max.enforce",
+    "topics",
+    "topics.regex",
+    "transforms",
+    "value.converter",
+];
+
+/// Prefixes of options that are checked elsewhere, or passed on to something else.
+const FRAMEWORK_PREFIXES: &[&str] = &[
+    "admin.override.",
+    "consumer.override.",
+    "errors.",
+    "header.converter.",
+    "kafka.max.partition.validation",
+    "key.converter.",
+    "predicates.",
+    "producer.override.",
+    "topic.creation.",
+    "transaction.boundary",
+    "transforms.",
+    "value.converter.",
+];
+
+/// The most typos for which a similar option is suggested.
+const MAX_TYPOS: usize = 3;
+
+/// The number of single-character edits that turn one string into the other.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let substitute = diagonal + usize::from(x != *y);
+            diagonal = row[j + 1];
+            row[j + 1] = substitute.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
 }
 
 /// The docs do not say which options are case-sensitive, so case is ignored rather than risk
@@ -259,6 +360,57 @@ mod tests {
             list.option_errors(&config(&[("mode", "TABLE, X")])).len(),
             1
         );
+    }
+
+    #[test]
+    fn unknown_options_get_a_warning_and_a_suggestion() {
+        let datagen = ConnectorDefinition::get_connector_by_name("DatagenSource").unwrap();
+        let warnings = |name: &str| datagen.unknown_option_warnings(&config(&[(name, "x")]));
+        assert!(warnings("qickstart")[0].contains("did you mean 'quickstart'?"));
+        assert!(warnings("tasks.maxx")[0].contains("did you mean 'tasks.max'?"));
+        assert!(warnings("Kafka.topic")[0].contains("did you mean 'kafka.topic'?"));
+        let unrelated = warnings("something.else.entirely");
+        assert!(unrelated[0].contains("'something.else.entirely' is not a documented option"));
+        assert!(!unrelated[0].contains("did you mean"));
+        for name in [
+            "quickstart",
+            "connector.class",
+            "transforms.a.type",
+            "value.converter.schemas.enable",
+            "kafka.max.partition.validation.disable",
+        ] {
+            assert!(warnings(name).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn documented_options_are_never_unknown() {
+        for platform in [Platform::Cloud, Platform::Oss] {
+            for entry in catalog(platform) {
+                let options: HashMap<String, String> = entry
+                    .options
+                    .keys()
+                    .map(|name| (name.clone(), String::new()))
+                    .collect();
+                assert!(entry
+                    .to_definition()
+                    .unknown_option_warnings(&options)
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn edit_distance_counts_single_character_edits() {
+        for (a, b, expected) in [
+            ("", "", 0),
+            ("", "abc", 3),
+            ("abc", "", 3),
+            ("kitten", "sitting", 3),
+            ("topic", "topics", 1),
+        ] {
+            assert_eq!(edit_distance(a, b), expected, "{a} {b}");
+        }
     }
 
     #[test]
