@@ -4,7 +4,8 @@ use connect_util::{
     error::ConnectUtilError,
     types::{ConnectorOptions, Platform},
 };
-use tracing::info;
+use std::process::ExitCode;
+use tracing::{info, level_filters::LevelFilter};
 
 #[derive(Parser)]
 #[command(name = "connect-util")]
@@ -65,11 +66,28 @@ enum Commands {
 
 #[cfg(not(tarpaulin_include))]
 #[tokio::main]
-async fn main() -> Result<(), ConnectUtilError> {
-    tracing_subscriber::fmt::init();
+async fn main() -> ExitCode {
+    // Logs are off unless RUST_LOG asks for them, and never mix with output on stdout.
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|level| level.parse().ok())
+        .unwrap_or(LevelFilter::OFF);
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(std::io::stderr)
+        .init();
 
-    let cli = Cli::parse();
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+#[cfg(not(tarpaulin_include))]
+async fn run(cli: Cli) -> Result<(), ConnectUtilError> {
     let mut app = ConnectUtilApp::new()
         .await?
         .with_platform(cli.platform)

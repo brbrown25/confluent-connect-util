@@ -139,7 +139,7 @@ connect-util validate --config-file connector.tf
 
 The validation checks:
 - Connector configuration structure (required fields, sensitive fields)
-- Terraform resource structure (status, environment, kafka_cluster blocks)
+- Terraform resource structure (environment and kafka_cluster blocks, and both configuration maps)
 - Connector-specific configuration requirements
 - Single Message Transforms (SMTs) and predicates
 
@@ -151,6 +151,12 @@ connect-util validate --config-file connector.tf --strict
 ```
 
 Terraform references such as `var.topic` count as set, but their values cannot be checked.
+
+Settings can be spread over `merge(...)` and `locals` in the same file. If part of them is only known to
+Terraform, the rest is checked and a warning says so. A connector that cannot be read at all, for example
+because `connector.class` is a variable, is listed as not checked, and `--strict` then fails.
+
+Options that the connector does not document give a warning, with a suggestion if it looks like a typo.
 
 SMT checks cover missing or misspelled types, missing `$Key`/`$Value` suffixes, required properties,
 invalid values, duplicate aliases and undefined predicates. On Confluent Cloud they also cover the limit of
@@ -540,6 +546,8 @@ The generated Terraform uses direct `confluent_connector` resources with:
 
 ## Troubleshooting
 
+Set `RUST_LOG=info` to print logs to stderr.
+
 ### Common Issues
 
 **Issue**: "Command not found: connect-util"
@@ -552,7 +560,7 @@ The generated Terraform uses direct `confluent_connector` resources with:
 - **Solution**: Verify the connector name is correct using `connect-util list-plugins`
 
 **Issue**: "Failed to validate Terraform structure"
-- **Solution**: Ensure the Terraform file uses `resource "confluent_connector"` with proper `environment` and `kafka_cluster` blocks
+- **Solution**: Ensure the Terraform file uses `resource "confluent_connector"` with an `environment` block that has an `id`
 
 ## License
 
