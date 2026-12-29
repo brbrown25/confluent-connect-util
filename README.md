@@ -169,7 +169,8 @@ because `connector.class` is a variable, is listed as not checked, and `--strict
 
 Options that the connector does not document give a warning, with a suggestion if it looks like a typo.
 So do secrets written into the file instead of referenced with a variable or a config provider.
-Numbers and booleans have to fit the documented type.
+Numbers and booleans have to fit the documented type, and `<REPLACE_WITH_...>` placeholders have to be
+replaced.
 
 Confluent Cloud custom connectors (`confluent.connector.type = "CUSTOM"`) are accepted. The tool does not
 know their own options, so only their secrets and transforms are checked.
