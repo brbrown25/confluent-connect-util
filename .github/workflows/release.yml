@@ -51,8 +51,9 @@ jobs:
           - target: aarch64-pc-windows-msvc
             os: windows-latest
     env:
-      # One target, or several separated by commas
-      TARGETS: ${{ matrix.target }}
+      # One target, or several separated by commas. Not named TARGETS: Windows ignores case in variable
+      # names, so that would hide the `targets` variable inside the toolchain action.
+      BUILD_TARGETS: ${{ matrix.target }}
       PACKAGES: ${{ matrix.packages }}
     defaults:
       run:
@@ -77,13 +78,13 @@ jobs:
       # No cache here: a release must not contain anything another workflow run left behind.
       - name: Build
         run: |
-          for target in ${TARGETS//,/ }; do
+          for target in ${BUILD_TARGETS//,/ }; do
             cargo build --release --locked --target "$target"
           done
 
       - name: Create archive
         run: |
-          for target in ${TARGETS//,/ }; do
+          for target in ${BUILD_TARGETS//,/ }; do
             name="connect-util-$TAG-$target"
             if [[ "$target" == *windows* ]]; then
               (cd "target/$target/release" && 7z a "$GITHUB_WORKSPACE/$name.zip" connect-util.exe)
