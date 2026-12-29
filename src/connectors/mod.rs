@@ -159,15 +159,46 @@ impl ConnectorDefinition {
     pub fn value_errors(&self, config: &HashMap<String, String>) -> Vec<String> {
         let mut errors = Vec::new();
         for field in self.required_configs.iter().chain(&self.optional_configs) {
-            let (Some(value), Some(valid_values)) = (config.get(&field.name), &field.valid_values)
-            else {
+            let Some(value) = config.get(&field.name) else {
                 continue;
             };
-            if !is_unresolved(value) && !accepts(field, valid_values, value) {
-                errors.push(format!(
-                    "Invalid value '{}' for field '{}'. Valid values: {:?}",
-                    value, field.name, valid_values
-                ));
+            if is_unresolved(value) || value.contains("<REPLACE_WITH_") {
+                continue;
+            }
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let type_error = match field.field_type.as_str() {
+                "int" | "integer" | "long" | "short" => {
+                    trimmed.parse::<i64>().is_err().then(|| {
+                        format!(
+                            "Invalid value '{}' for field '{}'. Expected an integer",
+                            value, field.name
+                        )
+                    })
+                }
+                "boolean" => (!trimmed.eq_ignore_ascii_case("true")
+                    && !trimmed.eq_ignore_ascii_case("false"))
+                .then(|| {
+                    format!(
+                        "Invalid value '{}' for field '{}'. Expected true or false",
+                        value, field.name
+                    )
+                }),
+                _ => None,
+            };
+            if let Some(error) = type_error {
+                errors.push(error);
+                continue;
+            }
+            if let Some(valid_values) = &field.valid_values {
+                if !accepts(field, valid_values, value) {
+                    errors.push(format!(
+                        "Invalid value '{}' for field '{}'. Valid values: {:?}",
+                        value, field.name, valid_values
+                    ));
+                }
             }
         }
         errors
@@ -455,5 +486,71 @@ mod tests {
             connector.validate_config(&plain, &secret),
             Err("Missing required configuration: connection.host".to_string())
         );
+    }
+
+    fn typed_definition(field_type: &str) -> ConnectorDefinition {
+        let option = CatalogOption {
+            field_type: field_type.to_string(),
+            ..CatalogOption::default()
+        };
+        CatalogEntry {
+            class: "X".to_string(),
+            display_name: "X".to_string(),
+            connector_type: ConnectorType::Sink,
+            description: String::new(),
+            source: String::new(),
+            example_configs: vec![],
+            options: BTreeMap::from([("value".to_string(), option)]),
+        }
+        .to_definition()
+    }
+
+    #[test]
+    fn typed_values_are_checked_and_references_skipped() {
+        let int = typed_definition("int");
+        for value in ["42", "-1", "", "${var.x}"] {
+            assert!(
+                int.option_errors(&config(&[("value", value)])).is_empty(),
+                "{value}"
+            );
+        }
+        for value in ["abc", "1.5"] {
+            assert_eq!(
+                int.option_errors(&config(&[("value", value)])).len(),
+                1,
+                "{value}"
+            );
+        }
+
+        let long = typed_definition("long");
+        for value in ["9223372036854775807", "-9223372036854775808", "${var.x}"] {
+            assert!(
+                long.option_errors(&config(&[("value", value)])).is_empty(),
+                "{value}"
+            );
+        }
+        assert_eq!(long.option_errors(&config(&[("value", "abc")])).len(), 1);
+
+        let boolean = typed_definition("boolean");
+        for value in ["true", "FALSE", "", "${var.x}"] {
+            assert!(
+                boolean
+                    .option_errors(&config(&[("value", value)]))
+                    .is_empty(),
+                "{value}"
+            );
+        }
+        for value in ["yes", "1"] {
+            assert_eq!(
+                boolean.option_errors(&config(&[("value", value)])).len(),
+                1,
+                "{value}"
+            );
+        }
+
+        let real = ConnectorDefinition::get_connector_by_name("DatagenSource").unwrap();
+        let error = real.value_errors(&config(&[("tasks.max", "abc")]));
+        assert!(error.iter().any(|e| e.contains("tasks.max")), "{error:?}");
+        assert!(real.value_errors(&config(&[("tasks.max", "4")])).is_empty());
     }
 }
