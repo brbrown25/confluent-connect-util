@@ -193,6 +193,7 @@ Generate Terraform configuration for a connector.
 **Options:**
 - `-n, --name <NAME>`: Connector name (optional - will prompt if not provided)
 - `-o, --output <OUTPUT>`: Output file path (optional - prints to the terminal if not provided)
+- `--force`: Overwrite the output file if it already exists
 
 **Example:**
 ```bash

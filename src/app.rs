@@ -137,6 +137,9 @@ impl ConnectUtilApp {
         &mut self,
         options: ConnectorOptions,
     ) -> Result<(), ConnectUtilError> {
+        if let Some(output_path) = &options.output {
+            ensure_output_available(Path::new(output_path), options.force)?;
+        }
         // Only the configuration goes to stdout, so that it can be redirected to a file.
         eprintln!("🚀 Welcome to the Kafka Connect Terraform Generator!");
         eprintln!();
@@ -227,7 +230,7 @@ impl ConnectUtilApp {
 
         // Step 7: Output configuration
         if let Some(output_path) = options.output {
-            std::fs::write(&output_path, &output)?;
+            write_generated_file(Path::new(&output_path), &output, options.force)?;
             println!("✅ {} configuration written to: {}", kind, output_path);
         } else {
             eprintln!("📄 Generated {} Configuration:", kind);
@@ -933,6 +936,24 @@ fn is_custom(config: &HashMap<String, String>) -> bool {
         .get("confluent.connector.type")
         .is_some_and(|kind| kind.eq_ignore_ascii_case("CUSTOM"))
         || config.contains_key("confluent.custom.plugin.id")
+}
+
+/// Refuses to replace an existing output file unless `--force` was given.
+fn ensure_output_available(path: &Path, force: bool) -> Result<(), ConnectUtilError> {
+    if !force && path.exists() {
+        return Err(ConnectUtilError::Config(format!(
+            "Output file already exists: {}. Use --force to overwrite it.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Writes a generated configuration, replacing an existing file only with `force`.
+fn write_generated_file(path: &Path, content: &str, force: bool) -> Result<(), ConnectUtilError> {
+    ensure_output_available(path, force)?;
+    std::fs::write(path, content)?;
+    Ok(())
 }
 
 /// Asks for topics. An empty answer leaves a placeholder.
@@ -1799,6 +1820,7 @@ resource "confluent_connector" "test" {
         let options = ConnectorOptions {
             name: Some("test-connector".to_string()),
             output: Some("test-output.tf".to_string()),
+            force: false,
         };
 
         // This test uses the non-interactive function
@@ -1816,6 +1838,7 @@ resource "confluent_connector" "test" {
         let options = ConnectorOptions {
             name: None, // Missing required field
             output: Some("test-output.tf".to_string()),
+            force: false,
         };
 
         // This should fail because required fields are missing
@@ -2779,5 +2802,26 @@ resource "confluent_connector" "{name}" {{
             report.errors.iter().filter(|e| *e == missing_name).count(),
             1
         );
+    }
+
+    #[test]
+    fn test_write_generated_file_refuses_existing_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.tf");
+        std::fs::write(&path, "old content").unwrap();
+
+        let error = write_generated_file(&path, "new content", false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert!(error.contains("--force"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old content");
+
+        write_generated_file(&path, "new content", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+
+        let fresh = dir.path().join("fresh.tf");
+        write_generated_file(&fresh, "fresh content", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "fresh content");
     }
 }

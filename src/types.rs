@@ -33,6 +33,7 @@ pub enum Platform {
 pub struct ConnectorOptions {
     pub name: Option<String>,
     pub output: Option<String>,
+    pub force: bool,
 }
 
 // Terraform Types
@@ -219,10 +220,12 @@ mod tests {
         let options = ConnectorOptions {
             name: Some("test-connector".to_string()),
             output: Some("output.tf".to_string()),
+            force: true,
         };
 
         assert_eq!(options.name, Some("test-connector".to_string()));
         assert_eq!(options.output, Some("output.tf".to_string()));
+        assert!(options.force);
     }
 
     #[test]
@@ -230,6 +233,7 @@ mod tests {
         let options = ConnectorOptions::default();
         assert_eq!(options.name, None);
         assert_eq!(options.output, None);
+        assert!(!options.force);
     }
 
     #[test]

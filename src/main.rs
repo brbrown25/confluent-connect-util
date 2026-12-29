@@ -35,6 +35,10 @@ enum Commands {
         /// Output file path (optional - will prompt if not provided)
         #[arg(short, long)]
         output: Option<String>,
+
+        /// Overwrite the output file if it already exists
+        #[arg(long)]
+        force: bool,
     },
 
     /// Validate a connector configuration
@@ -94,9 +98,17 @@ async fn run(cli: Cli) -> Result<(), ConnectUtilError> {
         .with_strict(cli.strict);
 
     match cli.command {
-        Commands::Generate { name, output } => {
+        Commands::Generate {
+            name,
+            output,
+            force,
+        } => {
             info!("Starting interactive Terraform generation");
-            let options = ConnectorOptions { name, output };
+            let options = ConnectorOptions {
+                name,
+                output,
+                force,
+            };
             app.generate_terraform_interactive(options).await?;
         }
 
@@ -140,7 +152,7 @@ mod tests {
         .unwrap();
 
         match cli.command {
-            Commands::Generate { name, output } => {
+            Commands::Generate { name, output, .. } => {
                 assert_eq!(name, Some("test-connector".to_string()));
                 assert_eq!(output, Some("test-output.tf".to_string()));
             }
@@ -153,7 +165,7 @@ mod tests {
         let cli = Cli::try_parse_from(["connect-util", "generate"]).unwrap();
 
         match cli.command {
-            Commands::Generate { name, output } => {
+            Commands::Generate { name, output, .. } => {
                 assert_eq!(name, None);
                 assert_eq!(output, None);
             }
@@ -276,7 +288,7 @@ mod tests {
         .unwrap();
 
         match cli.command {
-            Commands::Generate { name, output } => {
+            Commands::Generate { name, output, .. } => {
                 assert_eq!(name, Some("test-connector".to_string()));
                 assert_eq!(output, Some("test.tf".to_string()));
             }
@@ -315,5 +327,19 @@ mod tests {
         let version = cli.render_version().to_string();
 
         assert!(version.contains("0.1.0"));
+    }
+
+    #[test]
+    fn test_cli_parsing_generate_force_flag() {
+        let result = Cli::try_parse_from([
+            "connect-util",
+            "generate",
+            "--name",
+            "my-connector",
+            "--output",
+            "my-connector.tf",
+            "--force",
+        ]);
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 }
