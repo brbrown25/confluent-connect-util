@@ -98,7 +98,7 @@ impl ConnectUtilApp {
         // Step 2: Get connector type
         let connector_type = Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Select connector type")
-            .items(&["Source", "Sink"])
+            .items(["Source", "Sink"])
             .interact()
             .map_err(|e| {
                 ConnectUtilError::Config(format!("Failed to select connector type: {}", e))
