@@ -26,19 +26,33 @@ jobs:
       created: ${{ steps.release.outputs.release_created }}
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
+      # Pull requests from the app start CI, and a maintainer can approve them.
+      - name: Get a token for the release app
+        id: app
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
       - name: Run release-please
         id: release
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
 
-      # Pull requests opened with GITHUB_TOKEN do not start workflows, but main requires ci-ok.
+      # Without the app, the pull request does not start workflows, but main requires ci-ok.
       - name: Start CI on the release pull request
-        if: steps.release.outputs.pr
+        if: steps.release.outputs.pr && !steps.app.outputs.token
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.release.outputs.pr }}
         run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$(jq -r .headBranchName <<< "$PR")"
 
-  # A tag created with GITHUB_TOKEN does not start release.yml either, so call it.
+  # release.yml only starts by itself for alpha tags, so call it.
   binaries:
     name: Binaries
     needs: release-please
