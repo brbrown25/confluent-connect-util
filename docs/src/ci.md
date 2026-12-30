@@ -12,7 +12,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v7
-  - uses: brbrown25/confluent-connect-util@v0.1.1
+  - uses: brbrown25/confluent-connect-util@v0.1.2
     with:
       paths: infrastructure
       sarif-file: connectors.sarif
@@ -31,7 +31,7 @@ Set `platform: oss` for self-managed connectors, and `strict: false` to only rep
 ```yaml
 repos:
   - repo: https://github.com/brbrown25/confluent-connect-util
-    rev: v0.1.1
+    rev: v0.1.2
     hooks:
       - id: connect-util # or connect-util-oss for self-managed connectors
 ```

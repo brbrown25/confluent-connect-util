@@ -64,7 +64,7 @@ In GitHub Actions:
 
 <!-- x-release-please-start-version -->
 ```yaml
-- uses: brbrown25/confluent-connect-util@v0.1.1
+- uses: brbrown25/confluent-connect-util@v0.1.2
   with:
     paths: infrastructure
 ```

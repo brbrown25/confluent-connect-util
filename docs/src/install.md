@@ -26,7 +26,7 @@ Set the version and your platform, then download from the
 
 <!-- x-release-please-start-version -->
 ```bash
-VERSION=v0.1.1
+VERSION=v0.1.2
 # Linux: x86_64-unknown-linux-musl or aarch64-unknown-linux-musl (static, work on any distribution)
 # macOS: x86_64-apple-darwin (Intel) or aarch64-apple-darwin (Apple Silicon)
 TARGET=x86_64-unknown-linux-musl
