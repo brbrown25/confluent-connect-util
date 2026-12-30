@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/brbrown25/confluent-connect-util/compare/v0.1.1...v0.1.2) (2026-12-30)
+
+
+### Documentation
+
+* keep the version in the examples current ([c3fcd1d](https://github.com/brbrown25/confluent-connect-util/commit/c3fcd1d3d02dbc6142ebbfae2151cafc9c923e08))
+
 ## [0.1.1](https://github.com/brbrown25/confluent-connect-util/compare/v0.1.0...v0.1.1) (2026-12-30)
 
 
