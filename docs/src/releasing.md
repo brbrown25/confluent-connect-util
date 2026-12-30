@@ -8,6 +8,10 @@ The version follows from the commit messages, which use
 [Conventional Commits](https://www.conventionalcommits.org/). Until 1.0, `feat:` and breaking changes
 (`feat!:`) raise the minor version, and `fix:` raises the patch version.
 
+The pull request also updates the version in the examples, between the `x-release-please-start-version` and
+`x-release-please-end-version` comments. List any other file that needs this under `extra-files` in
+`release-please-config.json`.
+
 A GitHub App opens the pull request, so that CI runs on it and a maintainer can approve it. Install the app on
 this repository with read and write access to Contents, Issues and Pull requests. Set the repository variable
 `RELEASE_APP_CLIENT_ID` to its client ID, and the secret `RELEASE_APP_PRIVATE_KEY` to its private key.

@@ -24,8 +24,9 @@ docker run --rm -v "$PWD:/work" ghcr.io/brbrown25/connect-util validate .
 Set the version and your platform, then download from the
 [Releases](https://github.com/brbrown25/confluent-connect-util/releases) page:
 
+<!-- x-release-please-start-version -->
 ```bash
-VERSION=v0.1.0
+VERSION=v0.1.1
 # Linux: x86_64-unknown-linux-musl or aarch64-unknown-linux-musl (static, work on any distribution)
 # macOS: x86_64-apple-darwin (Intel) or aarch64-apple-darwin (Apple Silicon)
 TARGET=x86_64-unknown-linux-musl
@@ -34,6 +35,7 @@ curl -fLO "https://github.com/brbrown25/confluent-connect-util/releases/download
 tar -xzf "connect-util-${VERSION}-${TARGET}.tar.gz"
 sudo mv connect-util /usr/local/bin/
 ```
+<!-- x-release-please-end-version -->
 
 SHA-256 checksums are in `checksums.txt` on the same page. With the GitHub CLI, you can also check that a file
 was built by this repository:
