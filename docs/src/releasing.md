@@ -8,7 +8,12 @@ The version follows from the commit messages, which use
 [Conventional Commits](https://www.conventionalcommits.org/). Until 1.0, `feat:` and breaking changes
 (`feat!:`) raise the minor version, and `fix:` raises the patch version.
 
-It needs **Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**.
+A GitHub App opens the pull request, so that CI runs on it and a maintainer can approve it. Install the app on
+this repository with read and write access to Contents, Issues and Pull requests. Set the repository variable
+`RELEASE_APP_CLIENT_ID` to its client ID, and the secret `RELEASE_APP_PRIVATE_KEY` to its private key.
+
+Without the app, the workflow uses `GITHUB_TOKEN`. That needs **Settings > Actions > General > Allow GitHub
+Actions to create and approve pull requests**, and GitHub may hold CI on the pull request until you rebase it.
 
 Each release also gets a Scoop manifest, a Homebrew formula and a container image. Two more steps are off
 until they are set up:
