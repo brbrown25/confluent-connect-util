@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/brbrown25/confluent-connect-util/compare/v0.1.0...v0.1.1) (2026-12-30)
+
+
+### Documentation
+
+* add the Homebrew and crates.io install commands ([dddd5de](https://github.com/brbrown25/confluent-connect-util/commit/dddd5defd8ecd53a985ebfbb4f51d97aa7d69aa0))
+
 ## 0.1.0 (2026-12-29)
 
 
