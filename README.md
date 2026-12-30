@@ -62,11 +62,13 @@ Add `--platform oss` for self-managed connectors.
 
 In GitHub Actions:
 
+<!-- x-release-please-start-version -->
 ```yaml
-- uses: brbrown25/confluent-connect-util@v0.1.0
+- uses: brbrown25/confluent-connect-util@v0.1.1
   with:
     paths: infrastructure
 ```
+<!-- x-release-please-end-version -->
 
 The documentation has more about [validating](https://brbrown25.github.io/confluent-connect-util/validate.html), [generating](https://brbrown25.github.io/confluent-connect-util/generate.html),
 [CI](https://brbrown25.github.io/confluent-connect-util/ci.html), and [every connector and its options](https://brbrown25.github.io/confluent-connect-util/connectors/index.html).

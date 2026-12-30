@@ -4,6 +4,7 @@
 
 This checks every connector in the repository, and shows problems on the changed lines of a pull request:
 
+<!-- x-release-please-start-version -->
 ```yaml
 permissions:
   contents: read
@@ -11,7 +12,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@v7
-  - uses: brbrown25/confluent-connect-util@v0.1.0
+  - uses: brbrown25/confluent-connect-util@v0.1.1
     with:
       paths: infrastructure
       sarif-file: connectors.sarif
@@ -20,18 +21,21 @@ steps:
     with:
       sarif_file: connectors.sarif
 ```
+<!-- x-release-please-end-version -->
 
 Set `platform: oss` for self-managed connectors, and `strict: false` to only report problems.
 
 ## pre-commit
 
+<!-- x-release-please-start-version -->
 ```yaml
 repos:
   - repo: https://github.com/brbrown25/confluent-connect-util
-    rev: v0.1.0
+    rev: v0.1.1
     hooks:
       - id: connect-util # or connect-util-oss for self-managed connectors
 ```
+<!-- x-release-please-end-version -->
 
 ## Other CI Systems
 
